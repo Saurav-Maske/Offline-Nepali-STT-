@@ -11,19 +11,51 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:record/record.dart';
 import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
 
+import 'bizable_speech_bridge.dart';
+
 const _indigo = Color(0xff3730a3);
 const _background = Color(0xfff8fafc);
 
 enum LabLanguage { auto, nepali, english, romanizedNepali }
 
-enum SttEngine { indicConformer, whisper }
+enum SttEngine { bilingual, indicConformer, whisper }
 
 extension SttEngineLabel on SttEngine {
   String get label => switch (this) {
+        SttEngine.bilingual => 'Nepali + English (bizAble)',
         SttEngine.indicConformer => 'IndicConformer Nepali',
         SttEngine.whisper => 'Whisper Tiny',
       };
+
+  /// The language choices that make sense for this engine.
+  List<LabLanguage> get languages => switch (this) {
+        SttEngine.bilingual => const [
+            LabLanguage.auto,
+            LabLanguage.nepali,
+            LabLanguage.english,
+          ],
+        SttEngine.indicConformer => const [LabLanguage.nepali],
+        SttEngine.whisper => LabLanguage.values,
+      };
 }
+
+/// Picks the engine that transcribes one bilingual (bizAble) recording.
+///
+/// Nepali goes to IndicConformer and English to Whisper. In auto mode,
+/// [detectedLanguage] is Whisper's spoken-language ID. bizAble only supports
+/// Nepali and English, and Whisper Tiny often hears Nepali as Hindi, Marathi
+/// or another language, so everything except English goes to IndicConformer.
+SttEngine bilingualRoute(LabLanguage language, {String? detectedLanguage}) =>
+    switch (language) {
+      LabLanguage.english => SttEngine.whisper,
+      LabLanguage.auto =>
+        detectedLanguage?.trim().toLowerCase() == 'en'
+            ? SttEngine.whisper
+            : SttEngine.indicConformer,
+      LabLanguage.nepali ||
+      LabLanguage.romanizedNepali =>
+        SttEngine.indicConformer,
+    };
 
 extension LabLanguageLabel on LabLanguage {
   String get label => switch (this) {
@@ -32,6 +64,16 @@ extension LabLanguageLabel on LabLanguage {
         LabLanguage.english => 'English (forced)',
         LabLanguage.romanizedNepali => 'Romanized Nepali (experimental)',
       };
+
+  /// The label shown in the language menu of [engine].
+  String labelFor(SttEngine engine) => engine == SttEngine.bilingual
+      ? switch (this) {
+          LabLanguage.auto => 'Auto: Nepali or English',
+          LabLanguage.nepali => 'Nepali (IndicConformer)',
+          LabLanguage.english => 'English (Whisper)',
+          LabLanguage.romanizedNepali => 'Nepali (IndicConformer)',
+        }
+      : label;
   String get whisperCode => switch (this) {
         // An empty Whisper language leaves multilingual language detection on.
         LabLanguage.auto => '',
@@ -194,12 +236,34 @@ class ModelManager {
 
 class SpeechResult {
   const SpeechResult(this.text, this.elapsed, this.audioDuration, this.language,
-      {this.detectedLanguage = ''});
+      {this.detectedLanguage = '', this.engineUsed, this.languageIdCode});
   final String text;
   final Duration elapsed;
   final double audioDuration;
   final LabLanguage language;
   final String detectedLanguage;
+
+  /// The engine that produced [text]; differs from the selected engine in
+  /// bilingual mode.
+  final SttEngine? engineUsed;
+
+  /// Whisper's raw spoken-language ID in bilingual auto mode.
+  final String? languageIdCode;
+
+  SpeechResult routed({
+    required Duration extraElapsed,
+    required LabLanguage requested,
+    String? languageIdCode,
+  }) =>
+      SpeechResult(
+        text,
+        elapsed + extraElapsed,
+        audioDuration,
+        requested,
+        detectedLanguage: detectedLanguage,
+        engineUsed: engineUsed,
+        languageIdCode: languageIdCode,
+      );
   String get detectedLanguageLabel => switch (detectedLanguage.toLowerCase()) {
         'ne' => 'Nepali',
         'en' => 'English',
@@ -214,95 +278,126 @@ class SttService {
   static const _nativeChannel =
       MethodChannel('bizablespeechlab/indicconformer');
   sherpa.OfflineRecognizer? _recognizer;
+  sherpa.SpokenLanguageIdentification? _languageId;
   final manager = ModelManager();
   Duration loadElapsed = Duration.zero;
   SttEngine? loadedEngine;
   LabLanguage? loadedLanguage;
   String? evaluationDirectory;
 
+  /// Whether the native IndicConformer model is loaded, so evaluation can run.
+  bool get indicConformerLoaded =>
+      loadedEngine == SttEngine.indicConformer ||
+      loadedEngine == SttEngine.bilingual;
+
   Future<void> init(
     SttEngine engine,
     LabLanguage language, {
     void Function(String fileName, int received, int total)? onDownloadProgress,
   }) async {
-    final watch = Stopwatch()..start();
-    _recognizer?.free();
-    _recognizer = null;
+    _freeSherpa();
     loadedEngine = null;
     loadedLanguage = null;
 
-    if (engine == SttEngine.indicConformer) {
-      final status =
-          await _nativeChannel.invokeMapMethod<String, Object?>('modelStatus');
-      if (status == null) {
-        throw StateError('IndicConformer model status was not returned.');
-      }
-      evaluationDirectory = status['evaluationDirectory'] as String?;
-      if (status['available'] != true) {
-        final modelPath = status['modelPath'];
-        final vocabularyPath = status['vocabularyPath'];
-        if (modelPath is! String || vocabularyPath is! String) {
-          throw StateError('IndicConformer download paths were not returned.');
-        }
-        try {
-          await manager.downloadIndicConformer(
-            modelPath: modelPath,
-            vocabularyPath: vocabularyPath,
-            onProgress: onDownloadProgress,
-          );
-        } on SocketException catch (error) {
-          throw StateError(
-            'Could not reach the model host. Connect to the internet and retry. '
-            '$error',
-          );
-        } on HttpException catch (error) {
-          throw StateError('IndicConformer download failed: $error');
-        } on TimeoutException catch (error) {
-          throw StateError(
-            'IndicConformer download timed out. Connect to a faster network '
-            'and retry. $error',
-          );
-        }
-        final downloadedStatus = await _nativeChannel
-            .invokeMapMethod<String, Object?>('modelStatus');
-        if (downloadedStatus?['available'] != true) {
-          throw StateError(
-            'IndicConformer download did not produce usable files. '
-            '${downloadedStatus?['detail'] ?? ''}',
-          );
-        }
-      }
-      final response = await _nativeChannel.invokeMapMethod<String, Object?>(
-        'initialize',
-      );
-      if (response == null || response['initialized'] != true) {
-        throw StateError('IndicConformer did not initialize successfully.');
-      }
-      final loadMs = response['loadElapsedMs'];
-      if (loadMs is! num) {
-        throw StateError('IndicConformer did not report its load duration.');
-      }
-      loadElapsed = Duration(milliseconds: loadMs.toInt());
-      watch.stop();
-      loadedEngine = engine;
-      loadedLanguage = LabLanguage.nepali;
-      return;
+    switch (engine) {
+      case SttEngine.indicConformer:
+        loadElapsed = await _initIndicConformer(onDownloadProgress);
+        loadedLanguage = LabLanguage.nepali;
+      case SttEngine.whisper:
+        await _nativeChannel.invokeMethod<Object?>('dispose');
+        loadElapsed = await _initWhisper(language.whisperCode);
+        loadedLanguage = language;
+      case SttEngine.bilingual:
+        // Both engines stay loaded so each recording can go to either one
+        // without reloading a model.
+        final indicElapsed = await _initIndicConformer(onDownloadProgress);
+        final whisperElapsed =
+            await _initWhisper(LabLanguage.english.whisperCode);
+        if (language == LabLanguage.auto) _ensureLanguageId();
+        loadElapsed = indicElapsed + whisperElapsed;
+        loadedLanguage = language;
     }
+    loadedEngine = engine;
+  }
 
-    await _nativeChannel.invokeMethod<Object?>('dispose');
+  /// Downloads (first launch only) and loads IndicConformer; returns the
+  /// native load time, which excludes the download.
+  Future<Duration> _initIndicConformer(
+    void Function(String fileName, int received, int total)? onDownloadProgress,
+  ) async {
+    final status =
+        await _nativeChannel.invokeMapMethod<String, Object?>('modelStatus');
+    if (status == null) {
+      throw StateError('IndicConformer model status was not returned.');
+    }
+    evaluationDirectory = status['evaluationDirectory'] as String?;
+    if (status['available'] != true) {
+      final modelPath = status['modelPath'];
+      final vocabularyPath = status['vocabularyPath'];
+      if (modelPath is! String || vocabularyPath is! String) {
+        throw StateError('IndicConformer download paths were not returned.');
+      }
+      try {
+        await manager.downloadIndicConformer(
+          modelPath: modelPath,
+          vocabularyPath: vocabularyPath,
+          onProgress: onDownloadProgress,
+        );
+      } on SocketException catch (error) {
+        throw StateError(
+          'Could not reach the model host. Connect to the internet and retry. '
+          '$error',
+        );
+      } on HttpException catch (error) {
+        throw StateError('IndicConformer download failed: $error');
+      } on TimeoutException catch (error) {
+        throw StateError(
+          'IndicConformer download timed out. Connect to a faster network '
+          'and retry. $error',
+        );
+      }
+      final downloadedStatus =
+          await _nativeChannel.invokeMapMethod<String, Object?>('modelStatus');
+      if (downloadedStatus?['available'] != true) {
+        throw StateError(
+          'IndicConformer download did not produce usable files. '
+          '${downloadedStatus?['detail'] ?? ''}',
+        );
+      }
+    }
+    final response = await _nativeChannel.invokeMapMethod<String, Object?>(
+      'initialize',
+    );
+    if (response == null || response['initialized'] != true) {
+      throw StateError('IndicConformer did not initialize successfully.');
+    }
+    final loadMs = response['loadElapsedMs'];
+    if (loadMs is! num) {
+      throw StateError('IndicConformer did not report its load duration.');
+    }
+    return Duration(milliseconds: loadMs.toInt());
+  }
+
+  Future<({String encoder, String decoder, String tokens})>
+      _whisperFiles() async => (
+            encoder: await manager.requireFile('whisper/encoder.int8.onnx'),
+            decoder: await manager.requireFile('whisper/decoder.int8.onnx'),
+            tokens: await manager.requireFile('whisper/tokens.txt'),
+          );
+
+  Future<Duration> _initWhisper(String languageCode) async {
+    final watch = Stopwatch()..start();
     sherpa.initBindings();
-    final encoder = await manager.requireFile('whisper/encoder.int8.onnx');
-    final decoder = await manager.requireFile('whisper/decoder.int8.onnx');
-    final tokens = await manager.requireFile('whisper/tokens.txt');
+    final files = await _whisperFiles();
     final model = sherpa.OfflineModelConfig(
       whisper: sherpa.OfflineWhisperModelConfig(
-        encoder: encoder,
-        decoder: decoder,
-        language: language.whisperCode,
+        encoder: files.encoder,
+        decoder: files.decoder,
+        language: languageCode,
         task: 'transcribe',
         tailPaddings: 1000,
       ),
-      tokens: tokens,
+      tokens: files.tokens,
       numThreads: 2,
       debug: false,
       provider: 'cpu',
@@ -311,9 +406,26 @@ class SttService {
     _recognizer = await sherpa.OfflineRecognizer.createAsync(
         sherpa.OfflineRecognizerConfig(model: model));
     watch.stop();
-    loadElapsed = watch.elapsed;
-    loadedEngine = engine;
-    loadedLanguage = language;
+    return watch.elapsed;
+  }
+
+  /// Whisper spoken-language ID, created on first use in auto mode only, so
+  /// forced-language use does not hold a second copy of the Whisper model.
+  sherpa.SpokenLanguageIdentification _ensureLanguageId() {
+    final existing = _languageId;
+    if (existing != null) return existing;
+    final recognizerModel = _recognizer?.config.model.whisper ??
+        (throw StateError('Whisper must be loaded before language ID.'));
+    return _languageId = sherpa.SpokenLanguageIdentification(
+      sherpa.SpokenLanguageIdentificationConfig(
+        whisper: sherpa.SpokenLanguageIdentificationWhisperConfig(
+          encoder: recognizerModel.encoder,
+          decoder: recognizerModel.decoder,
+        ),
+        numThreads: 2,
+        provider: 'cpu',
+      ),
+    );
   }
 
   Future<SpeechResult> recognize(
@@ -321,39 +433,83 @@ class SttService {
     SttEngine engine,
     LabLanguage language,
   ) async {
-    if (engine == SttEngine.indicConformer) {
-      final response = await _nativeChannel.invokeMapMethod<String, Object?>(
-        'recognize',
-        {'wavPath': wavPath},
-      );
-      if (response == null || response['text'] is! String) {
-        throw StateError('IndicConformer returned an invalid transcript.');
-      }
-      final elapsedMs = response['elapsedMs'];
-      final audioDuration = response['audioDurationSeconds'];
-      if (elapsedMs is! num || audioDuration is! num) {
-        throw StateError('IndicConformer returned invalid timing metadata.');
-      }
-      if (response['detectedLanguage'] != 'ne') {
-        throw StateError(
-            'IndicConformer returned an unexpected language code.');
-      }
-      return SpeechResult(
-        response['text']! as String,
-        Duration(milliseconds: elapsedMs.toInt()),
-        audioDuration.toDouble(),
-        LabLanguage.nepali,
-        detectedLanguage: 'ne',
-      );
+    switch (engine) {
+      case SttEngine.indicConformer:
+        return _recognizeIndicConformer(wavPath, LabLanguage.nepali);
+      case SttEngine.whisper:
+        return _recognizeWhisper(_readWave(wavPath), language);
+      case SttEngine.bilingual:
+        if (language != LabLanguage.auto) {
+          return bilingualRoute(language) == SttEngine.whisper
+              ? _recognizeWhisper(_readWave(wavPath), language)
+              : _recognizeIndicConformer(wavPath, language);
+        }
+        final wave = _readWave(wavPath);
+        final watch = Stopwatch()..start();
+        final identifier = _ensureLanguageId();
+        final stream = identifier.createStream();
+        final String heard;
+        try {
+          stream.acceptWaveform(
+              samples: wave.samples, sampleRate: wave.sampleRate);
+          heard = identifier.compute(stream).lang;
+        } finally {
+          stream.free();
+        }
+        watch.stop();
+        final result = bilingualRoute(language, detectedLanguage: heard) ==
+                SttEngine.whisper
+            ? _recognizeWhisper(wave, LabLanguage.english)
+            : await _recognizeIndicConformer(wavPath, LabLanguage.nepali);
+        return result.routed(
+          extraElapsed: watch.elapsed,
+          requested: language,
+          languageIdCode: heard,
+        );
     }
+  }
 
-    final recognizer =
-        _recognizer ?? (throw StateError('STT model is not ready.'));
+  Future<SpeechResult> _recognizeIndicConformer(
+    String wavPath,
+    LabLanguage requested,
+  ) async {
+    final response = await _nativeChannel.invokeMapMethod<String, Object?>(
+      'recognize',
+      {'wavPath': wavPath},
+    );
+    if (response == null || response['text'] is! String) {
+      throw StateError('IndicConformer returned an invalid transcript.');
+    }
+    final elapsedMs = response['elapsedMs'];
+    final audioDuration = response['audioDurationSeconds'];
+    if (elapsedMs is! num || audioDuration is! num) {
+      throw StateError('IndicConformer returned invalid timing metadata.');
+    }
+    if (response['detectedLanguage'] != 'ne') {
+      throw StateError('IndicConformer returned an unexpected language code.');
+    }
+    return SpeechResult(
+      response['text']! as String,
+      Duration(milliseconds: elapsedMs.toInt()),
+      audioDuration.toDouble(),
+      requested,
+      detectedLanguage: 'ne',
+      engineUsed: SttEngine.indicConformer,
+    );
+  }
+
+  sherpa.WaveData _readWave(String wavPath) {
     final wave = sherpa.readWave(wavPath);
     if (wave.samples.isEmpty || wave.sampleRate <= 0) {
       throw StateError(
           'The recording is empty or is not a readable PCM WAV file.');
     }
+    return wave;
+  }
+
+  SpeechResult _recognizeWhisper(sherpa.WaveData wave, LabLanguage language) {
+    final recognizer =
+        _recognizer ?? (throw StateError('STT model is not ready.'));
     final watch = Stopwatch()..start();
     final stream = recognizer.createStream();
     try {
@@ -366,7 +522,12 @@ class SttService {
         watch.elapsed,
         wave.samples.length / wave.sampleRate,
         language,
-        detectedLanguage: result.lang,
+        detectedLanguage: result.lang.isNotEmpty
+            ? result.lang
+            : language == LabLanguage.english
+                ? 'en'
+                : '',
+        engineUsed: SttEngine.whisper,
       );
     } finally {
       stream.free();
@@ -374,7 +535,7 @@ class SttService {
   }
 
   Future<Map<String, Object?>> evaluateManifest(String manifestPath) async {
-    if (loadedEngine != SttEngine.indicConformer) {
+    if (!indicConformerLoaded) {
       throw StateError('Initialize IndicConformer before running evaluation.');
     }
     final response = await _nativeChannel.invokeMapMethod<String, Object?>(
@@ -387,10 +548,14 @@ class SttService {
     return response;
   }
 
-  void dispose() {
+  void _freeSherpa() {
     _recognizer?.free();
     _recognizer = null;
+    _languageId?.free();
+    _languageId = null;
   }
+
+  void dispose() => _freeSherpa();
 }
 
 class RecordingService {
@@ -552,7 +717,7 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
   Timer? recordingTimer;
   List<Map<String, Object?>> benchmarkHistory = [];
   int tab = 0;
-  SttEngine engine = SttEngine.indicConformer;
+  SttEngine engine = SttEngine.bilingual;
   bool sttLoading = false, recordingNow = false, sttReady = false;
   String? sttError;
   String? modelDownloadMessage;
@@ -562,6 +727,7 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
   LabLanguage language = LabLanguage.auto;
   String? sttDetectedLanguage;
   String? sttDetectedLanguageLabel;
+  String? sttRouteDescription;
   DateTime? recordingStarted;
   Duration? sttElapsed;
   double sttAudioDuration = 0;
@@ -730,6 +896,7 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
       sttError = null;
       sttDetectedLanguage = null;
       sttDetectedLanguageLabel = null;
+      sttRouteDescription = null;
     });
     try {
       final selectedLanguage =
@@ -743,13 +910,22 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
       }
       final result = await stt.recognize(file, engine, selectedLanguage);
       if (result.text.trim().isEmpty) {
-        sttError = engine == SttEngine.indicConformer
+        sttError = result.engineUsed == SttEngine.indicConformer
             ? 'IndicConformer returned no text. Check that the recording is clear Nepali speech.'
-            : 'No speech was transcribed. Try a longer, clearer recording or force Nepali.';
+            : engine == SttEngine.bilingual
+                ? 'Whisper returned no text. Speak a little longer, or choose Nepali if you spoke Nepali.'
+                : 'No speech was transcribed. For Nepali, use IndicConformer or the Nepali + English engine.';
       }
       transcript.text = result.text;
       sttDetectedLanguage = result.detectedLanguage;
       sttDetectedLanguageLabel = result.detectedLanguageLabel;
+      sttRouteDescription = engine == SttEngine.bilingual
+          ? [
+              if (result.languageIdCode != null)
+                'language ID heard "${result.languageIdCode}"',
+              'transcribed by ${result.engineUsed?.label ?? 'unknown engine'}',
+            ].join(', ')
+          : null;
       sttElapsed = result.elapsed;
       sttAudioDuration = result.audioDuration;
       await _recordBenchmark({
@@ -757,6 +933,9 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
         'engine': engine.label,
         'language': selectedLanguage.label,
         'detectedLanguage': result.detectedLanguage,
+        if (result.engineUsed != null) 'engineUsed': result.engineUsed!.label,
+        if (result.languageIdCode != null)
+          'languageId': result.languageIdCode,
         'elapsedMs': result.elapsed.inMilliseconds,
         'duration': result.audioDuration,
         'rtf': result.realTimeFactor,
@@ -769,8 +948,8 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
 
   Future<void> evaluateIndicConformer() async {
     final manifestPath = evaluationManifest.text.trim();
-    if (engine != SttEngine.indicConformer || !sttReady) {
-      _show('Select and initialize IndicConformer before evaluation.');
+    if (!sttReady || !stt.indicConformerLoaded) {
+      _show('Initialize IndicConformer or Nepali + English before evaluation.');
       return;
     }
     if (manifestPath.isEmpty) {
@@ -865,7 +1044,7 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
       'Speech to Text',
       Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         const Text(
-            'Run Nepali IndicConformer locally, or select Whisper Tiny for comparison. IndicConformer downloads its model on first launch; both engines run inference locally.'),
+            'Nepali + English (bizAble) keeps both models loaded: Nepali goes to IndicConformer and English to Whisper Tiny. Auto uses Whisper language ID to choose. IndicConformer downloads its model on first launch; all recognition runs locally.'),
         const SizedBox(height: 12),
         DropdownButtonFormField<SttEngine>(
             initialValue: engine,
@@ -882,20 +1061,25 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
                     if (value == null) return;
                     setState(() {
                       engine = value;
+                      if (!value.languages.contains(language)) {
+                        language = value.languages.first;
+                      }
                       sttReady = false;
                       sttError = null;
                     });
                     unawaited(initStt());
                   }),
         const SizedBox(height: 12),
-        if (engine == SttEngine.whisper)
+        if (engine != SttEngine.indicConformer)
           DropdownButtonFormField<LabLanguage>(
+              key: ValueKey(engine),
               initialValue: language,
               decoration: const InputDecoration(
                   labelText: 'Language / experiment',
                   border: OutlineInputBorder()),
-              items: LabLanguage.values
-                  .map((l) => DropdownMenuItem(value: l, child: Text(l.label)))
+              items: engine.languages
+                  .map((l) => DropdownMenuItem(
+                      value: l, child: Text(l.labelFor(engine))))
                   .toList(),
               onChanged: sttLoading
                   ? null
@@ -976,7 +1160,37 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
         if (sttDetectedLanguage != null)
           Text(
               'Detected language: ${sttDetectedLanguageLabel ?? sttDetectedLanguage}'),
+        if (sttRouteDescription != null) Text('Routing: $sttRouteDescription'),
+        const SizedBox(height: 12),
+        _bizAblePreview(),
       ]));
+
+  /// What bizAble's assistant would receive and draft from the transcript.
+  /// Follows edits, so Nepali or English can also be typed to test it.
+  Widget _bizAblePreview() => ValueListenableBuilder<TextEditingValue>(
+        valueListenable: transcript,
+        builder: (context, value, _) {
+          if (value.text.trim().isEmpty) return const SizedBox.shrink();
+          final command = toBizAbleCommand(value.text);
+          final draft = BizAbleDraftPreview.parse(command);
+          return Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('bizAble entry',
+                      style: Theme.of(context).textTheme.titleSmall),
+                  const SizedBox(height: 4),
+                  SelectableText('Sent to the assistant: $command'),
+                  const SizedBox(height: 4),
+                  Text(draft.describe()),
+                ],
+              ),
+            ),
+          );
+        },
+      );
 
   Widget _benchmarks() => _shell(
       'Benchmarks / Model Info',
@@ -990,7 +1204,7 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
         ),
         const SizedBox(height: 12),
         Text(jsonEncode({
-          'selectedLanguage': language.label,
+          'selectedLanguage': language.labelFor(engine),
           'sttElapsedMs': sttElapsed?.inMilliseconds,
           'sttAudioDuration': sttAudioDuration,
           'sttRtf': sttElapsed == null || sttAudioDuration == 0
@@ -1002,7 +1216,7 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
         })),
         const SizedBox(height: 12),
         const Text(
-            'Both engines run inference locally. IndicConformer needs internet access for its initial model download; speech data is not uploaded.'),
+            'All engines run inference locally. IndicConformer needs internet access for its initial model download; speech data is not uploaded.'),
         const SizedBox(height: 12),
         const Text(
           'IndicConformer evaluation uses 30–50 consented, anonymized Nepali clips from at least two speakers. Audio and transcripts are processed locally; individual results are not saved to benchmark history.',
@@ -1026,7 +1240,7 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
           onPressed: evaluating ||
                   sttLoading ||
                   !sttReady ||
-                  engine != SttEngine.indicConformer
+                  !stt.indicConformerLoaded
               ? null
               : evaluateIndicConformer,
           icon: const Icon(Icons.fact_check_outlined),

@@ -24,10 +24,12 @@ internal class IndicConformerEngine private constructor(
 ) : AutoCloseable {
     private val environment = OrtEnvironment.getEnvironment()
 
-    fun status(): Map<String, Any> = mapOf(
+    fun status(reused: Boolean = false): Map<String, Any> = mapOf(
         "initialized" to true,
+        "reused" to reused,
         "modelBytes" to modelFile.length(),
-        "loadElapsedMs" to loadElapsedMs,
+        // A reused engine did no loading work for this request.
+        "loadElapsedMs" to if (reused) 0L else loadElapsedMs,
         "modelRevision" to MODEL_REVISION,
     )
 
@@ -96,6 +98,7 @@ internal class IndicConformerEngine private constructor(
         const val MODEL_BYTES = 137_677_313L
         private const val MODEL_FILE_NAME = "model.int8.onnx"
         private const val VOCAB_FILE_NAME = "vocab.txt"
+        private const val VERIFIED_STAMP_FILE_NAME = "model.int8.onnx.verified"
         private const val SAMPLE_RATE = 16_000
         private const val MEL_BINS = 80
         private const val MAX_AUDIO_SAMPLES = 60 * SAMPLE_RATE
@@ -140,9 +143,18 @@ internal class IndicConformerEngine private constructor(
                 "IndicConformer model size mismatch. Expected $MODEL_BYTES bytes; " +
                     "received ${model.length()} bytes."
             }
-            val actualHash = sha256(model)
-            require(actualHash.equals(MODEL_SHA256, ignoreCase = true)) {
-                "IndicConformer model SHA-256 mismatch. Verify the pinned model revision."
+            // Hashing 137 MB takes seconds on a phone, so it runs once per
+            // downloaded file; the stamp is invalidated if the file changes.
+            val stamp = File(directory, VERIFIED_STAMP_FILE_NAME)
+            val stampValue = "$MODEL_SHA256 ${model.length()} ${model.lastModified()}"
+            val alreadyVerified =
+                stamp.isFile && runCatching { stamp.readText() }.getOrNull() == stampValue
+            if (!alreadyVerified) {
+                val actualHash = sha256(model)
+                require(actualHash.equals(MODEL_SHA256, ignoreCase = true)) {
+                    "IndicConformer model SHA-256 mismatch. Verify the pinned model revision."
+                }
+                runCatching { stamp.writeText(stampValue) }
             }
             val vocabulary = IndicConformerDecoder.parseVocabulary(
                 vocabularyFile.readText(StandardCharsets.UTF_8)

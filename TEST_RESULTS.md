@@ -61,3 +61,25 @@ The device log found competing `libonnxruntime.so` files from Sherpa-ONNX and th
 ### Kotlin and Dart source compile errors
 
 The next device build reported PowerShell staging commands at the top of `IndicConformerEngine.kt`, before its Kotlin package declaration, plus missing `dart:async` symbols in `main.dart`. The stray commands were removed and the Dart async import restored. These source corrections still need a fresh `flutter run -d V2427` to verify.
+
+## Nepali + English engine for bizAble
+
+A **Nepali + English (bizAble)** engine is now the default. It loads IndicConformer and Whisper Tiny (forced English) together and routes each recording: Nepali to IndicConformer, English to Whisper, and Auto through Whisper spoken-language ID, where anything not identified as English goes to IndicConformer. Language ID is created only when Auto is used.
+
+Other changes:
+
+- Switching engines reuses an IndicConformer model that is already loaded instead of reloading it.
+- The 137 MB model SHA-256 is computed once per downloaded file and remembered in `model.int8.onnx.verified`; a changed size or modification time triggers a full re-check.
+- Evaluation also runs when the bilingual engine is loaded.
+
+Verified in this workspace: `dart analyze` (no new issues), `flutter test`, and a debug APK build (`flutter build apk --debug`, which compiles the Kotlin changes). Not verified: loading both engines together on a phone, language-ID accuracy on Nepali and English clips, memory use with both models loaded, and recognition latency. These need a device run.
+
+## bizAble bridge and Nepali numbers
+
+The pinned IndicConformer vocabulary was checked: it contains the Devanagari digits ०–९ (and word-initial १ and २) but no ASCII digits, Latin letters, commas or full stops. Amounts therefore arrive as "१५००" or as Nepali number words.
+
+`lib/bizable_speech_bridge.dart` converts transcripts into the Latin, ASCII-digit form bizAble's `AssistantBrain` reads. `test/bizable_speech_bridge_test.dart` covers Nepali digits, number words 1–99 with spelling variants, सय/हजार/लाख/करोड, fractions, counters, the ambiguous "छ", English number words, and whole shop sentences.
+
+Ten sentences were also run through bizAble's real `ProductAwareInterpreter` with a five-product inventory, using a temporary test in `bizAble/mobile` that was removed afterwards. Raw transcripts: 9 gave no draft and the English one was wrong (1 kg, Rs 145). Through the bridge: all 10 drafts had the right type, amount, quantity, product and payment method.
+
+`flutter test`: 74 tests pass. Not verified: real IndicConformer and Whisper output for these sentences spoken aloud. The bridge was tested on the text the models are expected to produce, not on recordings.
