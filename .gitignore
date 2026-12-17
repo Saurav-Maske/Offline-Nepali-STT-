@@ -1,0 +1,45 @@
+# Dart and Flutter
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+/.pub-cache/
+/build/
+
+# Android and Gradle build output
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/app/build/
+android/app/.cxx/
+android/captures/
+
+# Generated test and coverage output
+/coverage/
+
+# Local model downloads and private evaluation material
+assets/models/nepali_tts/
+/evaluation/
+evaluation-local/
+
+# Local environment and signing credentials
+.env
+.env.*
+!.env.example
+android/key.properties
+*.jks
+*.keystore
+
+# IDE and operating-system files
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.log
+
+# Download/build leftovers
+*.download
+assets/models/**/*.zip
+assets/models/**/*.tar.gz

@@ -1,0 +1,27 @@
+name: bizable_speech_lab
+description: Offline speech recognition research app for BizAble.
+publish_to: "none"
+version: 0.1.0+1
+
+environment:
+  sdk: ">=3.5.0 <4.0.0"
+
+dependencies:
+  crypto: ^3.0.8
+  flutter:
+    sdk: flutter
+  path_provider: ^2.1.5
+  permission_handler: ^12.0.1
+  record: ^7.2.0
+  sherpa_onnx: ^2.0.4
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/models/whisper/
+

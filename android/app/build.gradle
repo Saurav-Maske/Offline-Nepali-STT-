@@ -1,0 +1,71 @@
+plugins {
+    id "com.android.application"
+    id "dev.flutter.flutter-gradle-plugin"
+}
+
+configurations {
+    onnxRuntimeNative
+}
+
+android {
+    namespace "com.bizable.bizablespeechlab"
+    compileSdk flutter.compileSdkVersion
+    defaultConfig {
+        applicationId "com.bizable.bizablespeechlab"
+        minSdkVersion 24
+        targetSdk flutter.targetSdkVersion
+        versionCode 1
+        versionName "0.1.0"
+    }
+
+    sourceSets {
+        main {
+            jniLibs.srcDir("$buildDir/generated/onnxruntime-jni")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            pickFirsts += ["**/libonnxruntime.so"]
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
+}
+
+flutter { source "../.." }
+
+dependencies {
+    onnxRuntimeNative("com.microsoft.onnxruntime:onnxruntime-android:1.28.0") {
+        transitive = false
+    }
+    implementation "com.microsoft.onnxruntime:onnxruntime-android:1.28.0"
+    testImplementation "junit:junit:4.13.2"
+}
+
+def extractOnnxRuntimeNative = tasks.register("extractOnnxRuntimeNative", Sync) {
+    from({ zipTree(configurations.onnxRuntimeNative.singleFile) }) {
+        include "jni/**/libonnxruntime.so"
+        eachFile { fileDetails ->
+            fileDetails.relativePath = new RelativePath(
+            true,
+                *fileDetails.relativePath.segments.drop(1)
+            )
+        }
+        includeEmptyDirs = false
+    }
+    into(layout.buildDirectory.dir("generated/onnxruntime-jni"))
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(extractOnnxRuntimeNative)
+}

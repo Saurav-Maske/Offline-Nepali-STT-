@@ -1,0 +1,1074 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:record/record.dart';
+import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
+
+const _indigo = Color(0xff3730a3);
+const _background = Color(0xfff8fafc);
+
+enum LabLanguage { auto, nepali, english, romanizedNepali }
+
+enum SttEngine { indicConformer, whisper }
+
+extension SttEngineLabel on SttEngine {
+  String get label => switch (this) {
+        SttEngine.indicConformer => 'IndicConformer Nepali',
+        SttEngine.whisper => 'Whisper Tiny',
+      };
+}
+
+extension LabLanguageLabel on LabLanguage {
+  String get label => switch (this) {
+        LabLanguage.auto => 'Auto-detect (recommended)',
+        LabLanguage.nepali => 'Nepali (forced, experimental)',
+        LabLanguage.english => 'English (forced)',
+        LabLanguage.romanizedNepali => 'Romanized Nepali (experimental)',
+      };
+  String get whisperCode => switch (this) {
+        // An empty Whisper language leaves multilingual language detection on.
+        LabLanguage.auto => '',
+        LabLanguage.nepali => 'ne',
+        LabLanguage.english => 'en',
+        LabLanguage.romanizedNepali => 'ne',
+      };
+}
+
+class ModelStatus {
+  const ModelStatus(this.name, this.state, [this.detail]);
+  final String name;
+  final String state;
+  final String? detail;
+}
+
+class ModelManager {
+  static const _indicConformerRevision =
+      '5b29dcf7cf27dfc6dbd2e5d2f72583cb9001ddb6';
+  static const _indicConformerModelBytes = 137677313;
+  static const _indicConformerModelSha256 =
+      'd0ebb2298f49af137296169a9b2e7511e0aae62a780649a941ec7e10d2071513';
+  static const _indicConformerVocabularyBytes = 2811;
+
+  Future<Directory> _root() => getApplicationSupportDirectory();
+
+  Future<void> downloadIndicConformer({
+    required String modelPath,
+    required String vocabularyPath,
+    void Function(String fileName, int received, int total)? onProgress,
+  }) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 30)
+      ..idleTimeout = const Duration(seconds: 90);
+    final baseUri = Uri.parse(
+      'https://huggingface.co/OpenVoiceOS-Model-Exports/'
+      'ai4bharat-indicconformer-ne-onnx/resolve/$_indicConformerRevision/',
+    );
+    try {
+      await _downloadPinnedFile(
+        client,
+        baseUri.resolve('model.int8.onnx?download=true'),
+        File(modelPath),
+        expectedBytes: _indicConformerModelBytes,
+        expectedSha256: _indicConformerModelSha256,
+        onProgress: onProgress,
+      );
+      await _downloadPinnedFile(
+        client,
+        baseUri.resolve('vocab.txt?download=true'),
+        File(vocabularyPath),
+        expectedBytes: _indicConformerVocabularyBytes,
+        onProgress: onProgress,
+      );
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<void> _downloadPinnedFile(
+    HttpClient client,
+    Uri uri,
+    File destination, {
+    required int expectedBytes,
+    String? expectedSha256,
+    void Function(String fileName, int received, int total)? onProgress,
+  }) async {
+    await destination.parent.create(recursive: true);
+    if (await destination.exists() &&
+        await destination.length() == expectedBytes) {
+      if (expectedSha256 == null ||
+          (await sha256.bind(destination.openRead()).first)
+                  .toString()
+                  .toLowerCase() ==
+              expectedSha256) {
+        return;
+      }
+    }
+
+    final partial = File('${destination.path}.download');
+    if (await partial.exists()) await partial.delete();
+    try {
+      final request = await client.getUrl(uri);
+      request.followRedirects = true;
+      final response = await request.close();
+      if (response.statusCode != HttpStatus.ok) {
+        await response.drain<void>();
+        throw HttpException(
+          'Download returned HTTP ${response.statusCode}.',
+          uri: uri,
+        );
+      }
+
+      final fileName = destination.uri.pathSegments.last;
+      final sink = partial.openWrite();
+      var received = 0;
+      var lastReportedPercent = -1;
+      onProgress?.call(fileName, received, expectedBytes);
+      try {
+        await for (final chunk in response) {
+          received += chunk.length;
+          if (received > expectedBytes) {
+            throw StateError('$fileName download exceeded its expected size.');
+          }
+          sink.add(chunk);
+          final percent = received * 100 ~/ expectedBytes;
+          if (percent != lastReportedPercent) {
+            lastReportedPercent = percent;
+            onProgress?.call(fileName, received, expectedBytes);
+          }
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+
+      if (received != expectedBytes) {
+        throw StateError(
+          '$fileName download was incomplete: received $received of '
+          '$expectedBytes bytes.',
+        );
+      }
+      if (expectedSha256 != null) {
+        final digest = await sha256.bind(partial.openRead()).first;
+        if (digest.toString().toLowerCase() != expectedSha256) {
+          throw StateError('$fileName SHA-256 did not match the pinned model.');
+        }
+      }
+
+      if (await destination.exists()) await destination.delete();
+      await partial.rename(destination.path);
+      onProgress?.call(fileName, expectedBytes, expectedBytes);
+    } catch (_) {
+      if (await partial.exists()) await partial.delete();
+      rethrow;
+    }
+  }
+
+  Future<String> requireFile(String relative) async {
+    final root = await _root();
+    final file = File('${root.path}/$relative');
+    if (await file.exists() && await file.length() > 0) {
+      return file.path;
+    }
+
+    try {
+      final data = await rootBundle.load('assets/models/$relative');
+      await file.parent.create(recursive: true);
+      await file.writeAsBytes(
+          data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes));
+      if (await file.length() == 0) {
+        throw StateError('Bundled model file is empty: $relative');
+      }
+      return file.path;
+    } catch (_) {
+      throw StateError('Missing model file: $relative. See MODEL_SETUP.md.');
+    }
+  }
+}
+
+class SpeechResult {
+  const SpeechResult(this.text, this.elapsed, this.audioDuration, this.language,
+      {this.detectedLanguage = ''});
+  final String text;
+  final Duration elapsed;
+  final double audioDuration;
+  final LabLanguage language;
+  final String detectedLanguage;
+  String get detectedLanguageLabel => switch (detectedLanguage.toLowerCase()) {
+        'ne' => 'Nepali',
+        'en' => 'English',
+        '' => 'Not reported',
+        _ => detectedLanguage,
+      };
+  double get realTimeFactor =>
+      audioDuration == 0 ? 0 : elapsed.inMicroseconds / 1000000 / audioDuration;
+}
+
+class SttService {
+  static const _nativeChannel =
+      MethodChannel('bizablespeechlab/indicconformer');
+  sherpa.OfflineRecognizer? _recognizer;
+  final manager = ModelManager();
+  Duration loadElapsed = Duration.zero;
+  SttEngine? loadedEngine;
+  LabLanguage? loadedLanguage;
+  String? evaluationDirectory;
+
+  Future<void> init(
+    SttEngine engine,
+    LabLanguage language, {
+    void Function(String fileName, int received, int total)? onDownloadProgress,
+  }) async {
+    final watch = Stopwatch()..start();
+    _recognizer?.free();
+    _recognizer = null;
+    loadedEngine = null;
+    loadedLanguage = null;
+
+    if (engine == SttEngine.indicConformer) {
+      final status =
+          await _nativeChannel.invokeMapMethod<String, Object?>('modelStatus');
+      if (status == null) {
+        throw StateError('IndicConformer model status was not returned.');
+      }
+      evaluationDirectory = status['evaluationDirectory'] as String?;
+      if (status['available'] != true) {
+        final modelPath = status['modelPath'];
+        final vocabularyPath = status['vocabularyPath'];
+        if (modelPath is! String || vocabularyPath is! String) {
+          throw StateError('IndicConformer download paths were not returned.');
+        }
+        try {
+          await manager.downloadIndicConformer(
+            modelPath: modelPath,
+            vocabularyPath: vocabularyPath,
+            onProgress: onDownloadProgress,
+          );
+        } on SocketException catch (error) {
+          throw StateError(
+            'Could not reach the model host. Connect to the internet and retry. '
+            '$error',
+          );
+        } on HttpException catch (error) {
+          throw StateError('IndicConformer download failed: $error');
+        } on TimeoutException catch (error) {
+          throw StateError(
+            'IndicConformer download timed out. Connect to a faster network '
+            'and retry. $error',
+          );
+        }
+        final downloadedStatus = await _nativeChannel
+            .invokeMapMethod<String, Object?>('modelStatus');
+        if (downloadedStatus?['available'] != true) {
+          throw StateError(
+            'IndicConformer download did not produce usable files. '
+            '${downloadedStatus?['detail'] ?? ''}',
+          );
+        }
+      }
+      final response = await _nativeChannel.invokeMapMethod<String, Object?>(
+        'initialize',
+      );
+      if (response == null || response['initialized'] != true) {
+        throw StateError('IndicConformer did not initialize successfully.');
+      }
+      final loadMs = response['loadElapsedMs'];
+      if (loadMs is! num) {
+        throw StateError('IndicConformer did not report its load duration.');
+      }
+      loadElapsed = Duration(milliseconds: loadMs.toInt());
+      watch.stop();
+      loadedEngine = engine;
+      loadedLanguage = LabLanguage.nepali;
+      return;
+    }
+
+    await _nativeChannel.invokeMethod<Object?>('dispose');
+    sherpa.initBindings();
+    final encoder = await manager.requireFile('whisper/encoder.int8.onnx');
+    final decoder = await manager.requireFile('whisper/decoder.int8.onnx');
+    final tokens = await manager.requireFile('whisper/tokens.txt');
+    final model = sherpa.OfflineModelConfig(
+      whisper: sherpa.OfflineWhisperModelConfig(
+        encoder: encoder,
+        decoder: decoder,
+        language: language.whisperCode,
+        task: 'transcribe',
+        tailPaddings: 1000,
+      ),
+      tokens: tokens,
+      numThreads: 2,
+      debug: false,
+      provider: 'cpu',
+      modelType: 'whisper',
+    );
+    _recognizer = await sherpa.OfflineRecognizer.createAsync(
+        sherpa.OfflineRecognizerConfig(model: model));
+    watch.stop();
+    loadElapsed = watch.elapsed;
+    loadedEngine = engine;
+    loadedLanguage = language;
+  }
+
+  Future<SpeechResult> recognize(
+    String wavPath,
+    SttEngine engine,
+    LabLanguage language,
+  ) async {
+    if (engine == SttEngine.indicConformer) {
+      final response = await _nativeChannel.invokeMapMethod<String, Object?>(
+        'recognize',
+        {'wavPath': wavPath},
+      );
+      if (response == null || response['text'] is! String) {
+        throw StateError('IndicConformer returned an invalid transcript.');
+      }
+      final elapsedMs = response['elapsedMs'];
+      final audioDuration = response['audioDurationSeconds'];
+      if (elapsedMs is! num || audioDuration is! num) {
+        throw StateError('IndicConformer returned invalid timing metadata.');
+      }
+      if (response['detectedLanguage'] != 'ne') {
+        throw StateError(
+            'IndicConformer returned an unexpected language code.');
+      }
+      return SpeechResult(
+        response['text']! as String,
+        Duration(milliseconds: elapsedMs.toInt()),
+        audioDuration.toDouble(),
+        LabLanguage.nepali,
+        detectedLanguage: 'ne',
+      );
+    }
+
+    final recognizer =
+        _recognizer ?? (throw StateError('STT model is not ready.'));
+    final wave = sherpa.readWave(wavPath);
+    if (wave.samples.isEmpty || wave.sampleRate <= 0) {
+      throw StateError(
+          'The recording is empty or is not a readable PCM WAV file.');
+    }
+    final watch = Stopwatch()..start();
+    final stream = recognizer.createStream();
+    try {
+      stream.acceptWaveform(samples: wave.samples, sampleRate: wave.sampleRate);
+      recognizer.decode(stream);
+      watch.stop();
+      final result = recognizer.getResult(stream);
+      return SpeechResult(
+        result.text,
+        watch.elapsed,
+        wave.samples.length / wave.sampleRate,
+        language,
+        detectedLanguage: result.lang,
+      );
+    } finally {
+      stream.free();
+    }
+  }
+
+  Future<Map<String, Object?>> evaluateManifest(String manifestPath) async {
+    if (loadedEngine != SttEngine.indicConformer) {
+      throw StateError('Initialize IndicConformer before running evaluation.');
+    }
+    final response = await _nativeChannel.invokeMapMethod<String, Object?>(
+      'evaluate',
+      {'manifestPath': manifestPath},
+    );
+    if (response == null) {
+      throw StateError('IndicConformer evaluation returned no results.');
+    }
+    return response;
+  }
+
+  void dispose() {
+    _recognizer?.free();
+    _recognizer = null;
+  }
+}
+
+class RecordingService {
+  final recorder = AudioRecorder();
+  String? path;
+  DateTime? started;
+
+  Future<void> start() async {
+    final permission = await Permission.microphone.request();
+    if (!permission.isGranted) {
+      throw StateError(
+          'Microphone permission was denied. Enable it in Android settings.');
+    }
+    final dir = await getTemporaryDirectory();
+    path =
+        '${dir.path}/bizable_recording_${DateTime.now().millisecondsSinceEpoch}.wav';
+    started = DateTime.now();
+    await recorder.start(
+        const RecordConfig(
+            encoder: AudioEncoder.wav, sampleRate: 16000, numChannels: 1),
+        path: path!);
+  }
+
+  Future<String?> stop() async => recorder.stop();
+  Future<void> dispose() => recorder.dispose();
+}
+
+class WavMetadata {
+  const WavMetadata({
+    required this.sampleRate,
+    required this.channels,
+    required this.bitsPerSample,
+    required this.dataBytes,
+  });
+
+  final int sampleRate;
+  final int channels;
+  final int bitsPerSample;
+  final int dataBytes;
+
+  double get duration => sampleRate == 0 || channels == 0 || bitsPerSample == 0
+      ? 0
+      : dataBytes / (sampleRate * channels * (bitsPerSample / 8));
+}
+
+Future<WavMetadata> readWavMetadata(String path) async {
+  final bytes = await File(path).readAsBytes();
+  if (bytes.length < 44) {
+    throw StateError('Recording is too short or is not a readable WAV file.');
+  }
+
+  String ascii(int offset, int length) =>
+      String.fromCharCodes(bytes.sublist(offset, offset + length));
+  if (ascii(0, 4) != 'RIFF' || ascii(8, 4) != 'WAVE') {
+    throw StateError('Recording is not a RIFF/WAVE PCM file.');
+  }
+
+  final view = ByteData.sublistView(bytes);
+  var offset = 12;
+  int? sampleRate;
+  int? channels;
+  int? bitsPerSample;
+  int dataBytes = 0;
+  while (offset + 8 <= bytes.length) {
+    final chunk = ascii(offset, 4);
+    final size = view.getUint32(offset + 4, Endian.little);
+    if (chunk == 'fmt ' && offset + 16 <= bytes.length) {
+      channels = view.getUint16(offset + 10, Endian.little);
+      sampleRate = view.getUint32(offset + 12, Endian.little);
+      bitsPerSample = view.getUint16(offset + 22, Endian.little);
+    } else if (chunk == 'data') {
+      dataBytes = size;
+      break;
+    }
+    offset += 8 + size;
+  }
+
+  if (sampleRate == null ||
+      channels == null ||
+      bitsPerSample == null ||
+      dataBytes <= 0) {
+    throw StateError('Recording has missing or empty WAV audio data.');
+  }
+  return WavMetadata(
+    sampleRate: sampleRate,
+    channels: channels,
+    bitsPerSample: bitsPerSample,
+    dataBytes: dataBytes,
+  );
+}
+
+class Benchmark {
+  Benchmark(
+      {required this.kind, required this.elapsed, required this.duration});
+  final String kind;
+  final Duration elapsed;
+  final double duration;
+  double get realTimeFactor =>
+      duration == 0 ? 0 : elapsed.inMicroseconds / 1000000 / duration;
+  Map<String, Object> toJson() => {
+        'kind': kind,
+        'elapsedMs': elapsed.inMilliseconds,
+        'duration': duration,
+        'rtf': realTimeFactor
+      };
+}
+
+class BenchmarkStore {
+  Future<File> get _file async {
+    final directory = await getApplicationSupportDirectory();
+    return File('${directory.path}/bizable_benchmarks.json');
+  }
+
+  Future<List<Map<String, Object?>>> load() async {
+    final file = await _file;
+    if (!await file.exists()) return [];
+    try {
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! List) return [];
+      return decoded
+          .whereType<Map>()
+          .map((item) {
+            return item.map((key, value) => MapEntry(key.toString(), value));
+          })
+          .where((record) => record['kind'] == 'stt')
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> save(List<Map<String, Object?>> records) async {
+    final file = await _file;
+    await file.parent.create(recursive: true);
+    await file.writeAsString(
+      const JsonEncoder.withIndent('  ').convert(records),
+    );
+  }
+
+  Future<void> clear() async {
+    final file = await _file;
+    if (await file.exists()) await file.delete();
+  }
+}
+
+void main() => runApp(const BizAbleSpeechLab());
+
+class BizAbleSpeechLab extends StatefulWidget {
+  const BizAbleSpeechLab({super.key});
+  @override
+  State<BizAbleSpeechLab> createState() => _BizAbleSpeechLabState();
+}
+
+class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
+    with WidgetsBindingObserver {
+  final stt = SttService();
+  final recording = RecordingService();
+  final benchmarkStore = BenchmarkStore();
+  Timer? recordingTimer;
+  List<Map<String, Object?>> benchmarkHistory = [];
+  int tab = 0;
+  SttEngine engine = SttEngine.indicConformer;
+  bool sttLoading = false, recordingNow = false, sttReady = false;
+  String? sttError;
+  String? modelDownloadMessage;
+  double? modelDownloadProgress;
+  final transcript = TextEditingController();
+  final evaluationManifest = TextEditingController();
+  LabLanguage language = LabLanguage.auto;
+  String? sttDetectedLanguage;
+  String? sttDetectedLanguageLabel;
+  DateTime? recordingStarted;
+  Duration? sttElapsed;
+  double sttAudioDuration = 0;
+  Map<String, Object?>? indicEvaluationResult;
+  bool evaluating = false;
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      initStt();
+      _loadBenchmarks();
+    });
+  }
+
+  Future<void> _loadBenchmarks() async {
+    final records = await benchmarkStore.load();
+    if (!mounted) return;
+    setState(() => benchmarkHistory = records);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    recordingTimer?.cancel();
+    stt.dispose();
+    recording.dispose();
+    transcript.dispose();
+    evaluationManifest.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      if (recordingNow) {
+        stopRecording();
+      }
+    }
+  }
+
+  Future<void> initStt() async {
+    if (sttLoading) return;
+    setState(() {
+      sttLoading = true;
+      sttError = null;
+      sttReady = false;
+      modelDownloadMessage = null;
+      modelDownloadProgress = null;
+    });
+    try {
+      await stt.init(
+        engine,
+        language,
+        onDownloadProgress: (fileName, received, total) {
+          if (!mounted) return;
+          setState(() {
+            modelDownloadMessage = 'Downloading $fileName — '
+                '${(received / (1024 * 1024)).toStringAsFixed(1)} / '
+                '${(total / (1024 * 1024)).toStringAsFixed(1)} MB';
+            modelDownloadProgress =
+                total > 0 ? (received / total).clamp(0, 1).toDouble() : null;
+          });
+        },
+      );
+      sttReady = true;
+    } catch (e) {
+      sttError = _errorMessage(e);
+    }
+    if (mounted) {
+      setState(() {
+        sttLoading = false;
+        modelDownloadMessage = null;
+        modelDownloadProgress = null;
+      });
+    }
+  }
+
+  Future<void> _recordBenchmark(Map<String, Object?> record) async {
+    benchmarkHistory = [
+      record..['timestamp'] = DateTime.now().toIso8601String(),
+      ...benchmarkHistory,
+    ];
+    await benchmarkStore.save(benchmarkHistory);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> startRecording() async {
+    try {
+      await recording.start();
+      recordingStarted = DateTime.now();
+      recordingTimer?.cancel();
+      recordingTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+        if (mounted) setState(() {});
+      });
+      setState(() => recordingNow = true);
+    } catch (e) {
+      final status = await Permission.microphone.status;
+      if (status.isPermanentlyDenied) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: const Text(
+              'Microphone access is blocked. Open Android settings to enable it.'),
+          action: SnackBarAction(
+            label: 'Settings',
+            onPressed: openAppSettings,
+          ),
+        ));
+      } else {
+        _show('$e');
+      }
+    }
+  }
+
+  Future<void> stopRecording() async {
+    await recording.stop();
+    recordingTimer?.cancel();
+    recordingTimer = null;
+    recordingStarted = null;
+    if (mounted) setState(() => recordingNow = false);
+    final path = recording.path;
+    if (path == null) return;
+    try {
+      final metadata = await readWavMetadata(path);
+      if (metadata.channels != 1 ||
+          metadata.sampleRate != 16000 ||
+          metadata.bitsPerSample != 16) {
+        _show(
+            'Unexpected WAV: ${metadata.channels} channel(s), ${metadata.sampleRate} Hz, ${metadata.bitsPerSample}-bit. Expected mono 16 kHz PCM 16-bit.');
+        return;
+      }
+      if (metadata.duration < 0.25) {
+        _show('Recording is too short (${_duration(metadata.duration)}).');
+        return;
+      }
+      _show(
+          'Recording valid: ${_duration(metadata.duration)}, mono 16 kHz PCM.');
+    } catch (e) {
+      _show('$e');
+    }
+  }
+
+  Future<void> recognize() async {
+    final file = recording.path;
+    if (file == null || !await File(file).exists()) {
+      _show('Record a non-empty WAV file first.');
+      return;
+    }
+    try {
+      final metadata = await readWavMetadata(file);
+      if (metadata.channels != 1 ||
+          metadata.sampleRate != 16000 ||
+          metadata.bitsPerSample != 16 ||
+          metadata.duration < 0.25) {
+        _show(
+            'Recording must be at least 0.25 seconds of mono 16 kHz 16-bit PCM.');
+        return;
+      }
+    } catch (e) {
+      _show('$e');
+      return;
+    }
+    setState(() {
+      sttLoading = true;
+      sttError = null;
+      sttDetectedLanguage = null;
+      sttDetectedLanguageLabel = null;
+    });
+    try {
+      final selectedLanguage =
+          engine == SttEngine.indicConformer ? LabLanguage.nepali : language;
+      if (!sttReady ||
+          stt.loadedEngine != engine ||
+          (engine == SttEngine.whisper &&
+              stt.loadedLanguage != selectedLanguage)) {
+        await stt.init(engine, selectedLanguage);
+        sttReady = true;
+      }
+      final result = await stt.recognize(file, engine, selectedLanguage);
+      if (result.text.trim().isEmpty) {
+        sttError = engine == SttEngine.indicConformer
+            ? 'IndicConformer returned no text. Check that the recording is clear Nepali speech.'
+            : 'No speech was transcribed. Try a longer, clearer recording or force Nepali.';
+      }
+      transcript.text = result.text;
+      sttDetectedLanguage = result.detectedLanguage;
+      sttDetectedLanguageLabel = result.detectedLanguageLabel;
+      sttElapsed = result.elapsed;
+      sttAudioDuration = result.audioDuration;
+      await _recordBenchmark({
+        'kind': 'stt',
+        'engine': engine.label,
+        'language': selectedLanguage.label,
+        'detectedLanguage': result.detectedLanguage,
+        'elapsedMs': result.elapsed.inMilliseconds,
+        'duration': result.audioDuration,
+        'rtf': result.realTimeFactor,
+      });
+    } catch (e) {
+      sttError = _errorMessage(e);
+    }
+    if (mounted) setState(() => sttLoading = false);
+  }
+
+  Future<void> evaluateIndicConformer() async {
+    final manifestPath = evaluationManifest.text.trim();
+    if (engine != SttEngine.indicConformer || !sttReady) {
+      _show('Select and initialize IndicConformer before evaluation.');
+      return;
+    }
+    if (manifestPath.isEmpty) {
+      _show('Enter the evaluation manifest path shown by the model setup.');
+      return;
+    }
+    setState(() {
+      evaluating = true;
+      indicEvaluationResult = null;
+      sttError = null;
+    });
+    try {
+      indicEvaluationResult = await stt.evaluateManifest(manifestPath);
+    } catch (e) {
+      sttError = '$e';
+    }
+    if (mounted) setState(() => evaluating = false);
+  }
+
+  void _show(String message) => ScaffoldMessenger.of(context)
+      .showSnackBar(SnackBar(content: Text(message)));
+  String _errorMessage(Object error) {
+    final message = error.toString();
+    const badStatePrefix = 'Bad state: ';
+    return message.startsWith(badStatePrefix)
+        ? message.substring(badStatePrefix.length)
+        : message;
+  }
+
+  String _duration(double value) => '${value.toStringAsFixed(2)} s';
+
+  Future<void> _deleteTemporaryFiles() async {
+    final path = recording.path;
+    if (path != null) {
+      final file = File(path);
+      if (await file.exists()) await file.delete();
+    }
+    setState(() {
+      recording.path = null;
+    });
+    _show('Temporary recording cleared.');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+        theme: ThemeData(
+            useMaterial3: true,
+            colorScheme: ColorScheme.fromSeed(seedColor: _indigo),
+            scaffoldBackgroundColor: _background),
+        home: Builder(builder: (context) {
+          return Scaffold(
+            appBar: AppBar(title: const Text('BizAble Speech Lab'), actions: [
+              IconButton(
+                  onPressed: sttLoading ? null : initStt,
+                  tooltip: 'Retry speech recognition model loading',
+                  icon: const Icon(Icons.refresh))
+            ]),
+            body: IndexedStack(index: tab, children: [_stt(), _benchmarks()]),
+            bottomNavigationBar: NavigationBar(
+                selectedIndex: tab,
+                onDestinationSelected: (i) => setState(() => tab = i),
+                destinations: const [
+                  NavigationDestination(
+                      icon: Icon(Icons.mic), label: 'Speech to Text'),
+                  NavigationDestination(
+                      icon: Icon(Icons.speed), label: 'Benchmarks')
+                ]),
+          );
+        }));
+  }
+
+  Widget _shell(String title, Widget child) => SafeArea(
+          child: ListView(padding: const EdgeInsets.all(16), children: [
+        Text(title,
+            style: Theme.of(context)
+                .textTheme
+                .headlineSmall
+                ?.copyWith(fontWeight: FontWeight.bold)),
+        const SizedBox(height: 16),
+        child
+      ]));
+  Widget _status(String label, String value, {bool error = false}) => Card(
+      child: ListTile(
+          leading: Icon(error ? Icons.error_outline : Icons.offline_bolt,
+              color: error ? Colors.red : _indigo),
+          title: Text(label),
+          subtitle: Text(value),
+          trailing: const Icon(Icons.chevron_right)));
+
+  Widget _stt() => _shell(
+      'Speech to Text',
+      Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        const Text(
+            'Run Nepali IndicConformer locally, or select Whisper Tiny for comparison. IndicConformer downloads its model on first launch; both engines run inference locally.'),
+        const SizedBox(height: 12),
+        DropdownButtonFormField<SttEngine>(
+            initialValue: engine,
+            decoration: const InputDecoration(
+                labelText: 'Speech recognition engine',
+                border: OutlineInputBorder()),
+            items: SttEngine.values
+                .map((value) =>
+                    DropdownMenuItem(value: value, child: Text(value.label)))
+                .toList(),
+            onChanged: sttLoading
+                ? null
+                : (value) {
+                    if (value == null) return;
+                    setState(() {
+                      engine = value;
+                      sttReady = false;
+                      sttError = null;
+                    });
+                    unawaited(initStt());
+                  }),
+        const SizedBox(height: 12),
+        if (engine == SttEngine.whisper)
+          DropdownButtonFormField<LabLanguage>(
+              initialValue: language,
+              decoration: const InputDecoration(
+                  labelText: 'Language / experiment',
+                  border: OutlineInputBorder()),
+              items: LabLanguage.values
+                  .map((l) => DropdownMenuItem(value: l, child: Text(l.label)))
+                  .toList(),
+              onChanged: sttLoading
+                  ? null
+                  : (value) {
+                      if (value != null) setState(() => language = value);
+                    })
+        else
+          const Align(
+              alignment: Alignment.centerLeft,
+              child: Text('IndicConformer recognizes Nepali only.')),
+        const SizedBox(height: 16),
+        if (modelDownloadMessage != null) ...[
+          Text(modelDownloadMessage!),
+          const SizedBox(height: 8),
+          LinearProgressIndicator(value: modelDownloadProgress),
+          const SizedBox(height: 8),
+        ],
+        OutlinedButton.icon(
+            onPressed: sttLoading ? null : initStt,
+            icon: const Icon(Icons.download_done),
+            label: Text(sttLoading
+                ? modelDownloadMessage == null
+                    ? 'Loading STT model…'
+                    : 'Downloading model…'
+                : 'Initialize ${engine.label}')),
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(
+              child: FilledButton.icon(
+                  onPressed: recordingNow || sttLoading ? null : startRecording,
+                  icon: const Icon(Icons.mic),
+                  label: const Text('Start recording'))),
+          const SizedBox(width: 8),
+          Expanded(
+              child: OutlinedButton.icon(
+                  onPressed: recordingNow ? stopRecording : null,
+                  icon: const Icon(Icons.stop),
+                  label: const Text('Stop')))
+        ]),
+        const SizedBox(height: 8),
+        Text(recordingNow
+            ? 'Recording… ${recordingStarted == null ? '' : '${DateTime.now().difference(recordingStarted!).inSeconds}s'}'
+            : 'Ready. WAV: mono PCM at 16 kHz.'),
+        const SizedBox(height: 12),
+        FilledButton.icon(
+            onPressed: recordingNow || sttLoading ? null : recognize,
+            icon: const Icon(Icons.transcribe),
+            label: Text(sttLoading ? 'Recognizing…' : 'Recognize locally')),
+        TextButton.icon(
+          onPressed: _deleteTemporaryFiles,
+          icon: const Icon(Icons.delete_outline),
+          label: const Text('Delete temporary audio'),
+        ),
+        if (sttError != null)
+          Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child:
+                  Text(sttError!, style: const TextStyle(color: Colors.red))),
+        const SizedBox(height: 16),
+        TextField(
+            controller: transcript,
+            maxLines: 6,
+            decoration: const InputDecoration(
+                labelText: 'Editable transcript',
+                border: OutlineInputBorder())),
+        const SizedBox(height: 8),
+        Row(children: [
+          TextButton(
+              onPressed: () => transcript.clear(), child: const Text('Clear')),
+          TextButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: transcript.text));
+                _show('Transcript copied.');
+              },
+              child: const Text('Copy transcript')),
+          if (sttElapsed != null) Text('STT: ${sttElapsed!.inMilliseconds} ms')
+        ]),
+        if (sttDetectedLanguage != null)
+          Text(
+              'Detected language: ${sttDetectedLanguageLabel ?? sttDetectedLanguage}'),
+      ]));
+
+  Widget _benchmarks() => _shell(
+      'Benchmarks / Model Info',
+      Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        const Text('Only measured values are shown here.'),
+        const SizedBox(height: 12),
+        _status(
+          'STT model',
+          sttError ?? (sttReady ? 'Ready — ${engine.label}' : 'Not loaded'),
+          error: sttError != null,
+        ),
+        const SizedBox(height: 12),
+        Text(jsonEncode({
+          'selectedLanguage': language.label,
+          'sttElapsedMs': sttElapsed?.inMilliseconds,
+          'sttAudioDuration': sttAudioDuration,
+          'sttRtf': sttElapsed == null || sttAudioDuration == 0
+              ? null
+              : sttElapsed!.inMicroseconds / 1000000 / sttAudioDuration,
+          'sttLoadMs': stt.loadElapsed.inMilliseconds,
+          'offlineNote':
+              'No speech data is uploaded; IndicConformer needs network for its initial model download.'
+        })),
+        const SizedBox(height: 12),
+        const Text(
+            'Both engines run inference locally. IndicConformer needs internet access for its initial model download; speech data is not uploaded.'),
+        const SizedBox(height: 12),
+        const Text(
+          'IndicConformer evaluation uses 30–50 consented, anonymized Nepali clips from at least two speakers. Audio and transcripts are processed locally; individual results are not saved to benchmark history.',
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: evaluationManifest,
+          keyboardType: TextInputType.text,
+          decoration: InputDecoration(
+            labelText: 'Local evaluation TSV path',
+            hintText: stt.evaluationDirectory == null
+                ? 'Initialize IndicConformer to show the evaluation folder'
+                : '${stt.evaluationDirectory}/manifest.tsv',
+            border: const OutlineInputBorder(),
+          ),
+        ),
+        if (stt.evaluationDirectory != null)
+          SelectableText('Evaluation folder: ${stt.evaluationDirectory}'),
+        const SizedBox(height: 8),
+        FilledButton.icon(
+          onPressed: evaluating ||
+                  sttLoading ||
+                  !sttReady ||
+                  engine != SttEngine.indicConformer
+              ? null
+              : evaluateIndicConformer,
+          icon: const Icon(Icons.fact_check_outlined),
+          label:
+              Text(evaluating ? 'Evaluating locally…' : 'Run ASR evaluation'),
+        ),
+        if (indicEvaluationResult != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: SelectableText(
+              jsonEncode(indicEvaluationResult),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+        const SizedBox(height: 12),
+        Row(children: [
+          const Expanded(
+            child: Text('Saved benchmark history',
+                style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+          TextButton(
+            onPressed: benchmarkHistory.isEmpty
+                ? null
+                : () async {
+                    await benchmarkStore.clear();
+                    if (mounted) setState(() => benchmarkHistory = []);
+                  },
+            child: const Text('Clear'),
+          ),
+        ]),
+        if (benchmarkHistory.isEmpty)
+          const Text('No completed measurements yet.')
+        else
+          for (final record in benchmarkHistory)
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(
+                  jsonEncode(record),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+            ),
+      ]));
+}
