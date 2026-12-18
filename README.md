@@ -2,8 +2,57 @@
 
 BizAble Speech Lab is an Android-focused Flutter application for local speech-to-text experiments. It records mono 16 kHz PCM audio, runs either Nepali IndicConformer or multilingual Whisper Tiny, and reports measured recognition timings. There is no text-to-speech (TTS) feature.
 
+## Fit for bizAble (Nepali + English)
+
+bizAble needs one spoken sentence in Nepali or English to become a sale, expense or invoice draft that the owner checks before saving. This lab can do that offline, with these limits:
+
+| Need | Status here | Verdict |
+| --- | --- | --- |
+| Nepali speech | IndicConformer (AI4Bharat, trained on Nepali), Devanagari output | Right model for the job. Accuracy on real shop phrases is not yet measured. |
+| English speech | Whisper Tiny multilingual, forced to English | Works for clear speech; the smallest Whisper, so accented or noisy English will have more errors. A stronger English model is the first upgrade to try. |
+| Both in one session | **Nepali + English (bizAble)** engine keeps both models loaded and routes each recording | Added for bizAble. Use bizAble's chosen app language to force Nepali or English; Auto is a fallback. |
+| Auto language choice | Whisper Tiny language ID; anything not heard as English goes to IndicConformer | Reliable for clearly English or clearly Nepali clips; short or mixed clips can go the wrong way. |
+| Code-mixed speech ("दुई kg चामल") | IndicConformer writes English words in Devanagari (for example "केजी") | Handled by the bizAble bridge below. |
+| Amounts | IndicConformer's vocabulary has the digits ०–९ but no commas, full stops or Latin letters, so it writes "१५००" or words ("पन्ध्र सय", "डेढ हजार"). Whisper writes "1,500" or words ("two kilos") | bizAble's assistant reads only ASCII digits, so the bridge converts both. |
+| Offline | Recognition is fully local; IndicConformer (138 MB) downloads once on first launch | OK if bizAble can ask for that download on Wi-Fi during setup. |
+| Size and memory | 138 MB IndicConformer + 103 MB Whisper Tiny bundled in the APK; both in memory in bilingual mode | Heavy for low-end phones. Move Whisper to a first-launch download too before shipping. |
+| Android only | IndicConformer runs through a Kotlin MethodChannel | No iOS path yet. |
+| Device status | Two ONNX runtimes (Sherpa-ONNX and Microsoft's) share one `libonnxruntime.so` | **Not yet verified on a phone.** Must pass on a device before bizAble depends on it. |
+
+### The bizAble bridge
+
+bizAble's assistant (`AssistantBrain` in `bizAble/mobile/lib/features/assistant/demo_entry_interpreter.dart`) reads English and Romanized Nepali in Latin script with ASCII digits. Fed raw IndicConformer output, it drafts nothing: tested with 9 Devanagari shop sentences against bizAble's own parser, all 9 gave no draft, and "Sold two kilos of rice for three hundred rupees" was drafted as 1 kg for Rs 145.
+
+[`lib/bizable_speech_bridge.dart`](lib/bizable_speech_bridge.dart) fixes this. It has no Flutter or plugin imports, so bizAble can copy it unchanged and call `toBizAbleCommand(transcript)` before `AssistantBrain.respond`:
+
+| Spoken (IndicConformer output) | Sent to bizAble | bizAble draft |
+| --- | --- | --- |
+| दुई केजी चामल तीन सय रुपैयाँमा बेचें | 2 kg chamal 300 rs ma sold | Sale, 2 kg Rice, Rs 300 |
+| २ केजी चामल ३०० रुपैयाँमा बेचें | 2 kg chamal 300 rs ma sold | Sale, 2 kg Rice, Rs 300 |
+| मैले पाँचवटा वाइवाइ बेचें | 5 pcs waiwai sold | Sale, 5 Wai Wai, Rs 125 |
+| डेढ केजी दाल इसेवाबाट बेचें | 1.5 kg dal esewa sold | Sale, 1.5 kg Lentil, Rs 240, eSewa |
+| रु ५०० को दरले तीन झोला बेचें | rs 500 ko dar 3 jhola sold | Sale, 3 Cotton bag, Rs 1,500 |
+| दश केजी चिनी बाह्र सयमा किनें | 10 kg chini 1200 ma bought | Stock purchase, 10 kg Sugar, Rs 1,200 |
+| भाडा पन्ध्र हजार तिरें | bhada 15000 paid | Expense, Rent, Rs 15,000 |
+
+All 10 test sentences (Nepali words, Nepali digits, English and code-mixed) gave the right draft through bizAble's real parser.
+
+What it converts:
+
+- **Devanagari digits** ०–९ → 0–9, including decimals ("२.५") and digits joined to a postposition ("३००मा" → "300 ma").
+- **Nepali number words**: every word from 1 to 99 (Nepali has a distinct word for each), with common spelling variants (दुई/दुइ, पाँच/पांच, बीस/बिस, दश/दस); scales सय, हजार, लाख, करोड in the Indian system ("दुई हजार पाँच सय" → 2500, "एक लाख पचास हजार" → 150000); fractions आधा, डेढ, अढाई, साढे, सवा, पौने ("साढे तीन सय" → 350); counters वटा/ओटा/टा and एउटा. "छ" becomes 6 only before a unit, counter or scale, since it also means "is".
+- **English number words** from Whisper: "twenty-five", "fifteen hundred", "one hundred and five", "two and a half", "a dozen", lakh and crore.
+- **Shop words**: sell, buy and pay verbs, units (केजी, किलो, ग्राम, लिटर, प्याकेट, दर्जन), रुपैयाँ/रु, इसेवा, नगद, आज/हिजो and common expense words → the words bizAble already matches. Other Devanagari words are romanized ("वाइवाइ" → "waiwai", "चामल" → "chamal") for bizAble's product matching.
+
+Limits: Romanized Nepali number words ("dui saya") are not converted, because bizAble's Latin input would then misread English words such as "tin". Product names bizAble has no Romanized alias for depend on the plain romanization being close enough for its one-typo matching.
+
+The Speech to Text screen shows the converted command and a draft preview under the transcript; it follows edits, so sentences can also be typed to test it.
+
+**Recommendation:** use IndicConformer for Nepali and Whisper for English, routed by bizAble's language setting. Pass every transcript through `toBizAbleCommand` before bizAble's assistant. Integrate after a device run confirms both engines load together, and after the 30–50 clip Nepali evaluation below uses real bizAble phrases, including amounts.
+
 ## Features
 
+- **Nepali + English (bizAble):** default engine. Loads IndicConformer and Whisper Tiny together. Nepali recordings go to IndicConformer and English recordings to Whisper (forced English). Auto mode runs Whisper spoken-language ID first and sends everything except English to IndicConformer, because Whisper Tiny often labels Nepali as Hindi or Marathi. The transcript shows which engine handled it.
 - **IndicConformer Nepali:** Android-native ONNX Runtime inference. On first launch, the app downloads the pinned model and vocabulary over HTTPS, verifies the model size and SHA-256, and stores both outside the APK.
 - **Whisper Tiny:** multilingual Sherpa-ONNX inference using the encoder, decoder, and token files bundled as Flutter assets. Language can be auto-detected or explicitly selected; forced Nepali and Romanized Nepali are experimental.
 - **Local recording:** microphone audio is recorded as mono, 16 kHz, 16-bit PCM WAV. The app validates recordings before recognition and provides an action to delete the temporary WAV.
@@ -29,7 +78,7 @@ flutter pub get
 flutter run -d <device-id>
 ```
 
-IndicConformer Nepali is selected by default and initializes when the app opens. Its download progress appears on the Speech to Text screen. To compare with Whisper Tiny, select it in the engine menu. Whisper requires its three model files at the paths below; see [`MODEL_SETUP.md`](MODEL_SETUP.md) for model sources and setup:
+Nepali + English (bizAble) is selected by default and initializes both engines when the app opens. Its download progress appears on the Speech to Text screen. IndicConformer alone and Whisper Tiny alone remain in the engine menu for comparison. Whisper requires its three model files at the paths below; see [`MODEL_SETUP.md`](MODEL_SETUP.md) for model sources and setup:
 
 ```text
 assets/models/whisper/encoder.int8.onnx
@@ -72,7 +121,7 @@ The current UI and Dart services are in `lib/main.dart`:
 The native implementation is in `android/app/src/main/kotlin/com/bizable/bizablespeechlab/`:
 
 - `MainActivity.kt` exposes the `bizablespeechlab/indicconformer` Flutter `MethodChannel`. It handles model status, initialization, recognition, evaluation, and disposal. ONNX work is dispatched to a single-thread executor.
-- `IndicConformerEngine.kt` checks the pinned model size and SHA-256, validates the vocabulary and ONNX tensor contract, reads mono PCM16 WAV data, invokes ONNX Runtime, and returns recognized text and timing metadata. Audio is limited to 0.25–60 seconds at 16 kHz.
+- `IndicConformerEngine.kt` checks the pinned model size and SHA-256 (hashed once per downloaded file, then remembered in a `.verified` stamp), validates the vocabulary and ONNX tensor contract, reads mono PCM16 WAV data, invokes ONNX Runtime, and returns recognized text and timing metadata. Audio is limited to 0.25–60 seconds at 16 kHz.
 - `Nemo80Preprocessor.kt` converts audio samples into the normalized 80-bin log-mel features expected by this model export.
 - `IndicConformerDecoder.kt` performs greedy CTC decoding and converts vocabulary pieces into text.
 - `IndicConformerEvaluator.kt` reads a local TSV manifest, invokes the same engine for each clip, and calculates WER/CER and timing aggregates.
@@ -137,6 +186,7 @@ The Android module uses Java 17 and a minimum Android API level of 24. Native In
 │       └── test/kotlin/com/bizable/bizablespeechlab/  # Native unit tests
 ├── assets/models/whisper/                             # Bundled Whisper model assets
 ├── lib/main.dart                                      # Flutter UI and Dart services
+├── lib/bizable_speech_bridge.dart                     # Transcript → bizAble command (numbers, shop words)
 ├── test/                                              # Flutter tests
 ├── tool/evaluate_nepali_stt.dart                     # Standalone Whisper evaluator
 ├── MODEL_SETUP.md                                     # Model sources and evaluation notes

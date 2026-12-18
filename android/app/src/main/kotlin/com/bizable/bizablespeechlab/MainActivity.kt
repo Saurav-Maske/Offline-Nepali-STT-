@@ -20,11 +20,12 @@ class MainActivity : FlutterActivity() {
                     )
 
                     "initialize" -> execute(result) {
-                        indicConformer?.close()
-                        indicConformer = null
-                        IndicConformerEngine.create(applicationContext).also {
-                            indicConformer = it
-                        }.status()
+                        // Switching between engines in the app must not reload
+                        // a model that is already in memory.
+                        indicConformer?.status(reused = true)
+                            ?: IndicConformerEngine.create(applicationContext).also {
+                                indicConformer = it
+                            }.status()
                     }
 
                     "recognize" -> {
