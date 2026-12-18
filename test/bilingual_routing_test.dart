@@ -49,6 +49,7 @@ void main() {
       LabLanguage.nepali,
       detectedLanguage: 'ne',
       engineUsed: SttEngine.indicConformer,
+      nepaliText: 'दुई सय',
     );
     final routed = result.routed(
       extraElapsed: const Duration(milliseconds: 100),
@@ -60,6 +61,8 @@ void main() {
     expect(routed.language, LabLanguage.auto);
     expect(routed.engineUsed, SttEngine.indicConformer);
     expect(routed.languageIdCode, 'hi');
+    expect(routed.nepaliText, 'दुई सय');
+    expect(routed.englishText, isNull);
     expect(routed.realTimeFactor, closeTo(0.2, 0.0001));
   });
 }

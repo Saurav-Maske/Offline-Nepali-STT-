@@ -236,7 +236,11 @@ class ModelManager {
 
 class SpeechResult {
   const SpeechResult(this.text, this.elapsed, this.audioDuration, this.language,
-      {this.detectedLanguage = '', this.engineUsed, this.languageIdCode});
+      {this.detectedLanguage = '',
+      this.engineUsed,
+      this.languageIdCode,
+      this.nepaliText,
+      this.englishText});
   final String text;
   final Duration elapsed;
   final double audioDuration;
@@ -249,6 +253,14 @@ class SpeechResult {
 
   /// Whisper's raw spoken-language ID in bilingual auto mode.
   final String? languageIdCode;
+
+  /// What IndicConformer (or Whisper in Devanagari) heard, when it ran.
+  final String? nepaliText;
+
+  /// What Whisper heard in Latin script, when it ran. In bilingual auto mode
+  /// Whisper is forced to English, so for Nepali speech this is its rough
+  /// English rendering.
+  final String? englishText;
 
   SpeechResult routed({
     required Duration extraElapsed,
@@ -263,6 +275,8 @@ class SpeechResult {
         detectedLanguage: detectedLanguage,
         engineUsed: engineUsed,
         languageIdCode: languageIdCode,
+        nepaliText: nepaliText,
+        englishText: englishText,
       );
   String get detectedLanguageLabel => switch (detectedLanguage.toLowerCase()) {
         'ne' => 'Nepali',
@@ -444,27 +458,48 @@ class SttService {
               ? _recognizeWhisper(_readWave(wavPath), language)
               : _recognizeIndicConformer(wavPath, language);
         }
+        // Mixed Nepali + English speech is shown both ways, so auto mode runs
+        // both models: IndicConformer on its native thread while language ID
+        // and Whisper (forced to English) run here. Language ID only picks
+        // which transcript goes to bizAble.
         final wave = _readWave(wavPath);
         final watch = Stopwatch()..start();
-        final identifier = _ensureLanguageId();
-        final stream = identifier.createStream();
+        final nepaliFuture =
+            _recognizeIndicConformer(wavPath, LabLanguage.nepali);
         final String heard;
+        final SpeechResult english;
         try {
-          stream.acceptWaveform(
-              samples: wave.samples, sampleRate: wave.sampleRate);
-          heard = identifier.compute(stream).lang;
-        } finally {
-          stream.free();
+          final identifier = _ensureLanguageId();
+          final stream = identifier.createStream();
+          try {
+            stream.acceptWaveform(
+                samples: wave.samples, sampleRate: wave.sampleRate);
+            heard = identifier.compute(stream).lang;
+          } finally {
+            stream.free();
+          }
+          english = _recognizeWhisper(wave, LabLanguage.english);
+        } catch (_) {
+          unawaited(nepaliFuture.then((_) {}, onError: (_) {}));
+          rethrow;
         }
+        final nepali = await nepaliFuture;
         watch.stop();
-        final result = bilingualRoute(language, detectedLanguage: heard) ==
-                SttEngine.whisper
-            ? _recognizeWhisper(wave, LabLanguage.english)
-            : await _recognizeIndicConformer(wavPath, LabLanguage.nepali);
-        return result.routed(
-          extraElapsed: watch.elapsed,
-          requested: language,
+        final chosen =
+            bilingualRoute(language, detectedLanguage: heard) ==
+                    SttEngine.whisper
+                ? english
+                : nepali;
+        return SpeechResult(
+          chosen.text,
+          watch.elapsed,
+          chosen.audioDuration,
+          language,
+          detectedLanguage: chosen.detectedLanguage,
+          engineUsed: chosen.engineUsed,
           languageIdCode: heard,
+          nepaliText: nepali.text,
+          englishText: english.text,
         );
     }
   }
@@ -495,6 +530,7 @@ class SttService {
       requested,
       detectedLanguage: 'ne',
       engineUsed: SttEngine.indicConformer,
+      nepaliText: response['text']! as String,
     );
   }
 
@@ -517,6 +553,7 @@ class SttService {
       recognizer.decode(stream);
       watch.stop();
       final result = recognizer.getResult(stream);
+      final devanagari = containsDevanagari(result.text);
       return SpeechResult(
         result.text,
         watch.elapsed,
@@ -528,6 +565,8 @@ class SttService {
                 ? 'en'
                 : '',
         engineUsed: SttEngine.whisper,
+        nepaliText: devanagari ? result.text : null,
+        englishText: devanagari ? null : result.text,
       );
     } finally {
       stream.free();
@@ -728,6 +767,8 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
   String? sttDetectedLanguage;
   String? sttDetectedLanguageLabel;
   String? sttRouteDescription;
+  String? sttNepaliText;
+  String? sttEnglishText;
   DateTime? recordingStarted;
   Duration? sttElapsed;
   double sttAudioDuration = 0;
@@ -897,6 +938,8 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
       sttDetectedLanguage = null;
       sttDetectedLanguageLabel = null;
       sttRouteDescription = null;
+      sttNepaliText = null;
+      sttEnglishText = null;
     });
     try {
       final selectedLanguage =
@@ -916,14 +959,18 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
                 ? 'Whisper returned no text. Speak a little longer, or choose Nepali if you spoke Nepali.'
                 : 'No speech was transcribed. For Nepali, use IndicConformer or the Nepali + English engine.';
       }
-      transcript.text = result.text;
+      // Spoken numbers as digits: "दस हजार", "10 hajar", "ten thousand" → 10000.
+      transcript.text = normalizeSpokenNumbers(result.text);
+      sttNepaliText = result.nepaliText;
+      sttEnglishText = result.englishText;
       sttDetectedLanguage = result.detectedLanguage;
       sttDetectedLanguageLabel = result.detectedLanguageLabel;
       sttRouteDescription = engine == SttEngine.bilingual
           ? [
               if (result.languageIdCode != null)
                 'language ID heard "${result.languageIdCode}"',
-              'transcribed by ${result.engineUsed?.label ?? 'unknown engine'}',
+              '${result.nepaliText != null && result.englishText != null ? 'bizAble gets' : 'transcribed by'} '
+                  '${result.engineUsed?.label ?? 'unknown engine'}',
             ].join(', ')
           : null;
       sttElapsed = result.elapsed;
@@ -1044,7 +1091,7 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
       'Speech to Text',
       Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         const Text(
-            'Nepali + English (bizAble) keeps both models loaded: Nepali goes to IndicConformer and English to Whisper Tiny. Auto uses Whisper language ID to choose. IndicConformer downloads its model on first launch; all recognition runs locally.'),
+            'Nepali + English (bizAble) keeps both models loaded. Auto runs both on each recording and shows the speech in Nepali, in Latin script and in English, with spoken numbers as digits; Whisper language ID picks which one bizAble gets. IndicConformer downloads its model on first launch; all recognition runs locally.'),
         const SizedBox(height: 12),
         DropdownButtonFormField<SttEngine>(
             initialValue: engine,
@@ -1162,8 +1209,63 @@ class _BizAbleSpeechLabState extends State<BizAbleSpeechLab>
               'Detected language: ${sttDetectedLanguageLabel ?? sttDetectedLanguage}'),
         if (sttRouteDescription != null) Text('Routing: $sttRouteDescription'),
         const SizedBox(height: 12),
+        _bothLanguages(),
         _bizAblePreview(),
       ]));
+
+  /// The last recording in Nepali (Devanagari), the same words in Latin
+  /// script, and Whisper's English, each with numbers as digits.
+  Widget _bothLanguages() {
+    final nepali = sttNepaliText?.trim() ?? '';
+    final english = sttEnglishText?.trim() ?? '';
+    if (nepali.isEmpty && english.isEmpty) return const SizedBox.shrink();
+    final rows = <(String, String)>[
+      if (nepali.isNotEmpty) ('नेपाली', normalizeSpokenNumbers(nepali)),
+      if (nepali.isNotEmpty) ('Roman', toRomanTranscript(nepali)),
+      if (english.isNotEmpty) ('English', normalizeSpokenNumbers(english)),
+    ];
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Nepali and English',
+                style: Theme.of(context).textTheme.titleSmall),
+            for (final (label, text) in rows)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                        width: 64,
+                        child: Text(label,
+                            style:
+                                const TextStyle(fontWeight: FontWeight.w600))),
+                    Expanded(child: SelectableText(text)),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      tooltip: 'Use as transcript',
+                      icon: const Icon(Icons.input, size: 18),
+                      onPressed: () => transcript.text = text,
+                    ),
+                  ],
+                ),
+              ),
+            if (english.isNotEmpty && nepali.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  'English is Whisper Tiny forced to English; for Nepali speech it is a rough translation.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 
   /// What bizAble's assistant would receive and draft from the transcript.
   /// Follows edits, so Nepali or English can also be typed to test it.

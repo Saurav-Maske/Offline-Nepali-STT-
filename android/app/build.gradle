@@ -3,6 +3,20 @@ plugins {
     id "dev.flutter.flutter-gradle-plugin"
 }
 
+// IndicConformer (Kotlin, ai.onnxruntime) and sherpa-onnx (Whisper) both load a library named
+// libonnxruntime.so, but each was built against a different ONNX Runtime patch release and asks for
+// its own symbol version tag (VERS_x.y.z). An APK holds only one libonnxruntime.so, and Android's
+// linker rejects a mismatched tag: "cannot locate symbol OrtGetApiBase". We ship Microsoft's runtime
+// below and retag sherpa-onnx's requirement to the same version. ONNX Runtime keeps its C API and
+// ABI fixed within a minor release, so this is only allowed when major.minor match.
+def onnxRuntimeVersion = "1.28.0"
+def sherpaOnnxAndroidPlugins = [
+    "sherpa_onnx_android_arm64",
+    "sherpa_onnx_android_armeabi",
+    "sherpa_onnx_android_x86",
+    "sherpa_onnx_android_x86_64",
+]
+
 configurations {
     onnxRuntimeNative
 }
@@ -21,12 +35,14 @@ android {
     sourceSets {
         main {
             jniLibs.srcDir("$buildDir/generated/onnxruntime-jni")
+            jniLibs.srcDir("$buildDir/generated/sherpa-onnx-jni")
         }
     }
 
     packaging {
         jniLibs {
-            pickFirsts += ["**/libonnxruntime.so"]
+            // The app's own jniLibs (generated above) win over the plugin and AAR copies.
+            pickFirsts += ["**/libonnxruntime.so", "**/libsherpa-onnx-c-api.so"]
         }
     }
 
@@ -45,10 +61,10 @@ kotlin {
 flutter { source "../.." }
 
 dependencies {
-    onnxRuntimeNative("com.microsoft.onnxruntime:onnxruntime-android:1.28.0") {
+    onnxRuntimeNative("com.microsoft.onnxruntime:onnxruntime-android:$onnxRuntimeVersion") {
         transitive = false
     }
-    implementation "com.microsoft.onnxruntime:onnxruntime-android:1.28.0"
+    implementation "com.microsoft.onnxruntime:onnxruntime-android:$onnxRuntimeVersion"
     testImplementation "junit:junit:4.13.2"
 }
 
@@ -66,6 +82,112 @@ def extractOnnxRuntimeNative = tasks.register("extractOnnxRuntimeNative", Sync) 
     into(layout.buildDirectory.dir("generated/onnxruntime-jni"))
 }
 
+def patchSherpaOnnxNative = tasks.register("patchSherpaOnnxNative", Sync) {
+    def found = sherpaOnnxAndroidPlugins.findAll { rootProject.findProject(":$it") != null }
+    if (found.isEmpty()) {
+        throw new GradleException("No sherpa_onnx_android_* plugin project found; run flutter pub get.")
+    }
+    found.each { name ->
+        from(new File(rootProject.project(":$name").projectDir, "src/main/jniLibs")) {
+            include "*/libsherpa-onnx-c-api.so"
+        }
+    }
+    into(layout.buildDirectory.dir("generated/sherpa-onnx-jni"))
+    def wanted = onnxRuntimeVersion
+    inputs.property("onnxRuntimeVersion", wanted)
+    doLast {
+        destinationDir.eachFileRecurse(groovy.io.FileType.FILES) { lib ->
+            def from = OnnxRuntimeVersionTag.retag(lib, wanted)
+            if (from != null) {
+                logger.lifecycle("Retagged ${lib.parentFile.name}/${lib.name}: libonnxruntime.so $from -> VERS_$wanted")
+            }
+        }
+    }
+}
+
 tasks.named("preBuild").configure {
-    dependsOn(extractOnnxRuntimeNative)
+    dependsOn(extractOnnxRuntimeNative, patchSherpaOnnxNative)
+}
+
+/**
+ * Rewrites the libonnxruntime.so entry of an ELF library's version-needs table (.gnu.version_r)
+ * so it asks for VERS_<version> instead. Returns the old tag, or null if nothing changed.
+ */
+class OnnxRuntimeVersionTag {
+    static String retag(File lib, String version) {
+        byte[] bytes = lib.bytes
+        def buf = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        if (buf.getInt(0) != 0x464c457f || bytes[5] != 1) {
+            throw new GradleException("${lib}: not a little-endian ELF file")
+        }
+        boolean is64 = bytes[4] == 2
+        long shoff = is64 ? buf.getLong(0x28) : (buf.getInt(0x20) & 0xffffffffL)
+        int shentsize = buf.getShort(is64 ? 0x3A : 0x2E) & 0xffff
+        int shnum = buf.getShort(is64 ? 0x3C : 0x30) & 0xffff
+        def sectionOffset = { int i ->
+            int base = (int) (shoff + (long) i * shentsize)
+            (int) (is64 ? buf.getLong(base + 0x18) : (buf.getInt(base + 0x10) & 0xffffffffL))
+        }
+        def sectionLink = { int i ->
+            int base = (int) (shoff + (long) i * shentsize)
+            buf.getInt(base + (is64 ? 0x28 : 0x18))
+        }
+        def cString = { int off ->
+            int end = off
+            while (bytes[end] != 0) end++
+            new String(bytes, off, end - off, "US-ASCII")
+        }
+
+        String wantedTag = "VERS_" + version
+        String oldTag = null
+        for (int i = 0; i < shnum; i++) {
+            int base = (int) (shoff + (long) i * shentsize)
+            if (buf.getInt(base + 4) != 0x6ffffffe) continue // SHT_GNU_verneed
+            int strtab = sectionOffset(sectionLink(i))
+            int vn = sectionOffset(i)
+            while (true) {
+                int count = buf.getShort(vn + 2) & 0xffff
+                String file = cString(strtab + buf.getInt(vn + 4))
+                int aux = vn + buf.getInt(vn + 8)
+                for (int a = 0; a < count; a++) {
+                    int nameOff = strtab + buf.getInt(aux + 8)
+                    String tag = cString(nameOff)
+                    if (file == "libonnxruntime.so" && tag.startsWith("VERS_") && tag != wantedTag) {
+                        if (tag.length() != wantedTag.length() || !sameMinor(tag, wantedTag)) {
+                            throw new GradleException(
+                                "${lib} needs libonnxruntime.so $tag but the app ships $wantedTag. " +
+                                "Pick an onnxruntime-android version with the same major.minor as sherpa-onnx.")
+                        }
+                        byte[] name = wantedTag.getBytes("US-ASCII")
+                        System.arraycopy(name, 0, bytes, nameOff, name.length)
+                        buf.putInt(aux, elfHash(wantedTag))
+                        oldTag = tag
+                    }
+                    int nextAux = buf.getInt(aux + 12)
+                    if (nextAux == 0) break
+                    aux += nextAux
+                }
+                int nextVn = buf.getInt(vn + 12)
+                if (nextVn == 0) break
+                vn += nextVn
+            }
+        }
+        if (oldTag != null) lib.bytes = bytes
+        return oldTag
+    }
+
+    private static boolean sameMinor(String a, String b) {
+        a.tokenize(".").take(2) == b.tokenize(".").take(2)
+    }
+
+    private static int elfHash(String s) {
+        long h = 0
+        for (char c : s.toCharArray()) {
+            h = (h << 4) + (int) c
+            long g = h & 0xf0000000L
+            if (g != 0) h ^= g >>> 24
+            h &= ~g
+        }
+        return (int) h
+    }
 }

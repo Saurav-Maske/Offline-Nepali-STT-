@@ -80,12 +80,67 @@ void main() {
       'one lakh': '100000',
       'two and a half': '2.5',
       'half': '0.5',
-      'Rs. 1,500': 'rs 1500',
+      // Case is kept for display.
+      'Rs. 1,500': 'Rs 1500',
+      'Ten Thousand': '10000',
     };
     cases.forEach((said, expected) {
       test('$said → $expected', () {
         expect(normalizeSpokenNumbers(said), expected);
       });
+    });
+  });
+
+  group('Nepali numbers in Latin script', () {
+    final cases = <String, String>{
+      '10 hajar': '10000',
+      'das hajar': '10000',
+      '10 hazar': '10000',
+      'dui hajar panch saya': '2500',
+      'ek lakh': '100000',
+      'sadhe tin hajar': '3500',
+      'dedh hajar': '1500',
+      'pandhra saya': '1500',
+      'I sold rice for 10 hajar rupees': 'I sold rice for 10000 rupees',
+      // Words that are numbers only before a unit, scale or money word.
+      'tin ko dabba': 'tin ko dabba',
+      'tin kg': '3 kg',
+      'chamal kati cha': 'chamal kati cha',
+    };
+    cases.forEach((said, expected) {
+      test('$said → $expected', () {
+        expect(normalizeSpokenNumbers(said), expected);
+      });
+    });
+  });
+
+  group('Mixed Nepali and English speech', () {
+    test('English number words in Devanagari', () {
+      expect(normalizeSpokenNumbers('टेन थाउजेन्ड'), '10000');
+      expect(normalizeSpokenNumbers('दस थाउजेन्ड'), '10000');
+      expect(normalizeSpokenNumbers('टु सय'), 'टु 100');
+    });
+
+    test('Nepali line keeps Devanagari, numbers as digits', () {
+      expect(normalizeSpokenNumbers('मैले दस हजारको राइस सोल्ड गरें'),
+          'मैले 10000 को राइस सोल्ड गरें');
+    });
+
+    final roman = <String, String>{
+      'मैले दस हजारको राइस सोल्ड गरें': 'maile 10000 ko rice sold garen',
+      'मैले टेन थाउजेन्डको राइस सोल्ड गरें': 'maile 10000 ko rice sold garen',
+      '१० हजार रुपैयाँमा चामल बेचें': '10000 rupaiyan ma chamal bechen',
+      'दुई केजी सुगर तीन सय रुपैयाँमा बेचें':
+          '2 kg sugar 300 rupaiyan ma bechen',
+      'already English 10 hajar': 'already english 10000',
+    };
+    roman.forEach((said, expected) {
+      test('Roman: $said', () => expect(toRomanTranscript(said), expected));
+    });
+
+    test('bizAble command reads English loanwords', () {
+      expect(toBizAbleCommand('मैले दस हजारको राइस सोल्ड गरें'),
+          '10000 ko rice sold');
     });
   });
 

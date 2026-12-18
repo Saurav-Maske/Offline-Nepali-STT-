@@ -43,7 +43,7 @@ String toBizAbleCommand(String transcript) {
       out.add(word);
       continue;
     }
-    final mapped = _keyword(word);
+    final mapped = _keyword(word) ?? _loanword(word);
     if (mapped == null) {
       out.add(romanizeDevanagari(word));
     } else if (mapped.isNotEmpty) {
@@ -55,9 +55,14 @@ String toBizAbleCommand(String transcript) {
 
 /// Only the numbers rewritten: Devanagari digits and Nepali or English number
 /// words become ASCII digits; every other word is kept as it was said.
-/// "पन्ध्र सय रुपैयाँ" → "1500 रुपैयाँ", "two and a half kilos" → "2.5 kilos".
+/// "पन्ध्र सय रुपैयाँ" → "1500 रुपैयाँ", "two and a half kilos" → "2.5 kilos",
+/// "10 hajar" → "10000".
 String normalizeSpokenNumbers(String transcript) {
-  final merged = _mergeNumbers(_splitSuffixes(_tokenize(transcript)));
+  final tokens = _splitSuffixes(_tokenize(transcript, keepCase: true));
+  final merged = _mergeNumbers(
+    tokens.map((t) => t.toLowerCase()).toList(),
+    display: tokens,
+  );
   final out = <String>[];
   for (final token in merged) {
     if (token is num) {
@@ -72,6 +77,28 @@ String normalizeSpokenNumbers(String transcript) {
   }
   return out.join(' ');
 }
+
+/// The transcript in Latin script, word for word: numbers as ASCII digits,
+/// English words the speaker used put back in English, and Nepali words
+/// romanized. "मैले दस हजारको राइस सोल्ड गरें" → "maile 10000 ko rice sold
+/// garen". Unlike [toBizAbleCommand] nothing is dropped or reworded.
+String toRomanTranscript(String transcript) {
+  final merged = _mergeNumbers(_splitSuffixes(_tokenize(transcript)));
+  return merged
+      .map((token) {
+        if (token is num) return _formatNumber(token);
+        if (token == _postpositionMa) return 'ma';
+        if (token == _postpositionKo) return 'ko';
+        final word = token as String;
+        if (!_hasDevanagari(word)) return word;
+        return _loanword(word) ?? romanizeDevanagari(word);
+      })
+      .where((w) => w.isNotEmpty)
+      .join(' ');
+}
+
+/// Whether [text] has any Devanagari letter or digit.
+bool containsDevanagari(String text) => _hasDevanagari(text);
 
 /// What bizAble would draft from a command, by the same rules as its
 /// assistant, without the shop's inventory: a quick check in the lab that a
@@ -233,20 +260,21 @@ String _formatNumber(num value) {
       .replaceFirst(RegExp(r'\.$'), '');
 }
 
-List<String> _tokenize(String text) {
+/// Words, numbers and Devanagari digits as ASCII digits. Lower case unless
+/// [keepCase], for text shown back to the user.
+List<String> _tokenize(String text, {bool keepCase = false}) {
   final buffer = StringBuffer();
   for (final rune in text.runes) {
     final ch = String.fromCharCode(rune);
     final digit = _devanagariDigits.indexOf(ch);
     buffer.write(digit >= 0 ? '$digit' : ch);
   }
-  final s = buffer
-      .toString()
-      .toLowerCase()
+  final raw = buffer.toString();
+  final s = (keepCase ? raw : raw.toLowerCase())
       // "1,500", "1,24,600"
       .replaceAll(RegExp(r'(?<=\d),(?=\d)'), '')
       // "twenty-five"
-      .replaceAll(RegExp(r'(?<=[a-z])-(?=[a-z])'), ' ')
+      .replaceAll(RegExp(r'(?<=[a-zA-Z])-(?=[a-zA-Z])'), ' ')
       .replaceAll(RegExp(r'[।॥,;:?!"“”‘’()\[\]]'), ' ')
       .replaceAll(RegExp(r"'"), '')
       // A full stop that is not a decimal point ("रु.", "Rs.", end of sentence).
@@ -323,6 +351,7 @@ String? _postpositionToken(String s) => switch (s) {
     };
 
 bool _isKnown(String token) =>
+    _loanword(token) != null ||
     _isAsciiNumber(token) ||
     _nepaliValue(token) != null ||
     _scaleValue(token) != null ||
@@ -334,13 +363,15 @@ bool _isKnown(String token) =>
 /// Merges runs of number words and digits into numbers, Indian style:
 /// "दुई हजार पाँच सय" → 2500, "डेढ लाख" → 150000, "one hundred and five"
 /// → 105. Two numbers said one after another stay apart ("2 300").
-List<Object> _mergeNumbers(List<String> tokens) {
+/// Words that are not numbers come from [display] when given (the same
+/// tokens before lower-casing).
+List<Object> _mergeNumbers(List<String> tokens, {List<String>? display}) {
   final out = <Object>[];
   var i = 0;
   while (i < tokens.length) {
     final parsed = _parseNumber(tokens, i);
     if (parsed == null) {
-      out.add(tokens[i]);
+      out.add((display ?? tokens)[i]);
       i++;
     } else {
       out.add(parsed.$1);
@@ -396,7 +427,8 @@ List<Object> _mergeNumbers(List<String> tokens) {
     final coefficient = _coefficient(token);
     if (coefficient != null) {
       // "छ" is also "is": only a number before a unit, counter or scale.
-      if (_ambiguousNepali.contains(_fold(token)) &&
+      if ((_ambiguousNepali.contains(_fold(token)) ||
+              _ambiguousRoman.contains(token)) &&
           (next == null || !_quantifies(next))) {
         break;
       }
@@ -472,15 +504,18 @@ List<Object> _mergeNumbers(List<String> tokens) {
 
 num? _coefficient(String token) {
   if (_isAsciiNumber(token)) return num.parse(token);
-  return _nepaliValue(token) ?? _englishValue(token);
+  return _nepaliValue(token) ?? _englishValue(token) ?? _romanNumbers[token];
 }
 
 /// A unit, counter, scale or money word: what makes "छ" the number six.
 bool _quantifies(String token) {
   if (_scaleValue(token) != null) return true;
-  final mapped = _hasDevanagari(token) ? _keyword(token) : token;
+  final mapped =
+      _hasDevanagari(token) ? _keyword(token) ?? _loanword(token) : token;
   return mapped != null &&
-      (BizAbleDraftPreview._unitWords.containsKey(mapped) || mapped == 'rs');
+      (BizAbleDraftPreview._unitWords.containsKey(mapped) ||
+          const {'rs', 'rupee', 'rupees', 'rupaiya', 'rupiya', 'rupaiyan'}
+              .contains(mapped));
 }
 
 /// Nepali spelling varies (ी/ि, ँ/ं, श/स, व/ब…), and so does the model's
@@ -503,18 +538,55 @@ String _fold(String s) => s
 
 const _ambiguousNepali = {'छ'};
 
+/// Romanized Nepali number words that are also ordinary words ("tin" can,
+/// "char", "cha" is): numbers only before a unit, scale or money word.
+const _ambiguousRoman = {'tin', 'sat', 'char', 'cha', 'chha', 'ath'};
+
 num? _nepaliValue(String token) => _nepaliNumbers[_fold(token)];
-num? _englishValue(String token) => _englishNumbers[token];
+
+/// English number words, also when written in Devanagari ("टेन" → 10).
+num? _englishValue(String token) =>
+    _englishNumbers[token] ?? _englishNumbers[_loanword(token) ?? ''];
 
 num? _scaleValue(String token) =>
-    _englishScales[token] ?? _nepaliScales[_fold(token)];
+    _englishScales[token] ??
+    _romanScales[token] ??
+    _nepaliScales[_fold(token)] ??
+    _englishScales[_loanword(token) ?? ''];
 
 num? _fractionPrefix(String token) => switch (_fold(token)) {
       'साढे' || 'साढ' || 'साडे' => 0.5,
       'सबा' => 0.25,
       'पौने' => -0.25,
+      'sadhe' || 'sade' || 'saadhe' || 'sardhe' => 0.5,
+      'sawa' || 'sava' => 0.25,
+      'paune' => -0.25,
       _ => null,
     };
+
+/// Nepali scales in Latin script, as Whisper or a typist writes them
+/// ("10 hajar"). Not "say": that is English.
+const Map<String, num> _romanScales = {
+  'saya': 100, 'sae': 100, 'sai': 100, 'sau': 100,
+  'hajar': 1000, 'hajaar': 1000, 'hazar': 1000, 'hazaar': 1000,
+  'hajjar': 1000,
+  'karod': 10000000, 'karor': 10000000,
+};
+
+/// Common Nepali number words in Latin script.
+const Map<String, num> _romanNumbers = {
+  'ek': 1, 'dui': 2, 'tin': 3, 'teen': 3, 'char': 4, 'chaar': 4,
+  'panch': 5, 'paanch': 5, 'cha': 6, 'chha': 6, 'saat': 7, 'sat': 7,
+  'aath': 8, 'ath': 8, 'nau': 9, 'das': 10, 'dus': 10, 'dash': 10,
+  'egara': 11, 'eghara': 11, 'barha': 12, 'bahra': 12, 'terha': 13,
+  'chaudha': 14, 'pandhra': 15, 'sorha': 16, 'satra': 17, 'athara': 18,
+  'unnais': 19, 'bis': 20, 'pachchis': 25, 'pachis': 25, 'tis': 30,
+  // Not "sathi"/"saathi" (60): that is also "friend".
+  'chalis': 40, 'pachas': 50, 'sattari': 70,
+  'asi': 80, 'nabbe': 90,
+  'aadha': 0.5, 'adha': 0.5, 'dedh': 1.5, 'derh': 1.5, 'adhai': 2.5,
+  'arhai': 2.5,
+};
 
 final Map<String, num> _nepaliScales = {
   for (final e in const {
@@ -626,6 +698,49 @@ final Map<String, String> _keywords = {
     'मैले': '', 'म': '', 'हामीले': '', 'गरें': '', 'गरेँ': '', 'गरे': '',
     'गर्यो': '', 'गरेको': '', 'गरियो': '', 'भयो': '', 'छ': '', 'हो': '',
     'थियो': '', 'र': 'and', 'अनि': 'and',
+  }.entries)
+    _fold(e.key): e.value,
+};
+
+/// English words as IndicConformer spells them in Devanagari when a Nepali
+/// speaker mixes in English ("राइस" → "rice"). Folded like [_fold].
+String? _loanword(String token) => _loanwords[_fold(token)];
+
+final Map<String, String> _loanwords = {
+  for (final e in const {
+    // Numbers. Not "टु"/"फोर": they are as often "to"/"for".
+    'वान': 'one', 'थ्री': 'three', 'फाइभ': 'five', 'सिक्स': 'six',
+    'सेभेन': 'seven', 'सेभेन्': 'seven', 'एट': 'eight', 'नाइन': 'nine',
+    'टेन': 'ten', 'इलेभेन': 'eleven', 'ट्वेल्भ': 'twelve',
+    'फिफ्टिन': 'fifteen', 'ट्वेन्टी': 'twenty', 'थर्टी': 'thirty',
+    'फोर्टी': 'forty', 'फिफ्टी': 'fifty', 'सिक्स्टी': 'sixty',
+    'सेभेन्टी': 'seventy', 'एटी': 'eighty', 'नाइन्टी': 'ninety',
+    'हन्ड्रेड': 'hundred', 'हण्ड्रेड': 'hundred', 'हन्डर्ड': 'hundred',
+    'थाउजेन्ड': 'thousand', 'थाउजेण्ड': 'thousand', 'थाउजन्ड': 'thousand',
+    'थाउजेंड': 'thousand', 'मिलियन': 'million',
+    // Shop words
+    'सोल्ड': 'sold', 'सेल': 'sale', 'सेल्स': 'sales', 'बाइ': 'buy',
+    'बोट': 'bought', 'पर्चेज': 'purchase',
+    'पेड': 'paid', 'पे': 'pay', 'पेमेन्ट': 'payment', 'पेमेण्ट': 'payment',
+    'क्यास': 'cash', 'क्रेडिट': 'credit', 'टोटल': 'total',
+    'प्राइस': 'price', 'रेट': 'rate', 'डिस्काउन्ट': 'discount',
+    'प्रोफिट': 'profit', 'लस': 'loss', 'स्टक': 'stock',
+    'कस्टमर': 'customer', 'सप': 'shop', 'प्रोडक्ट': 'product',
+    'आइटम': 'item', 'अर्डर': 'order', 'डेलिभरी': 'delivery',
+    'बिल': 'bill', 'मनी': 'money', 'रुपिज': 'rupees', 'रुपीज': 'rupees',
+    'बिजनेस': 'business', 'एक्सपेन्स': 'expense', 'फर': 'for',
+    'इच': 'each', 'टुडे': 'today', 'यस्टर्डे': 'yesterday',
+    // Units
+    'केजी': 'kg', 'किलोग्राम': 'kilogram', 'ग्राम': 'gram',
+    'लिटर': 'liter', 'पिस': 'piece', 'पिसेस': 'pieces',
+    'प्याकेट': 'packet', 'डजन': 'dozen', 'बक्स': 'box',
+    // Goods
+    'राइस': 'rice', 'सुगर': 'sugar', 'अयल': 'oil', 'अइल': 'oil',
+    'सल्ट': 'salt', 'मिल्क': 'milk', 'एग': 'egg', 'एग्स': 'eggs',
+    'टी': 'tea', 'कफी': 'coffee', 'ब्रेड': 'bread', 'बिस्कुट': 'biscuit',
+    'नुडल्स': 'noodles', 'सोप': 'soap', 'स्याम्पु': 'shampoo',
+    'मोबाइल': 'mobile', 'रिचार्ज': 'recharge', 'फोन': 'phone',
+    'सर्ट': 'shirt', 'प्यान्ट': 'pant',
   }.entries)
     _fold(e.key): e.value,
 };
